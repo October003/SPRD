@@ -1,8 +1,9 @@
-"""SPRD Augmentation Pipeline: Schema-aware Evidence + Bidirectional Verification.
+"""SPRD Augmentation Pipeline: Multi-teacher Evidence + Schema-aware Purification.
 
 Module A: Generate IE-specific structured evidence (span, trigger, schema, boundary)
 Module B: Discriminative verification of candidates (supported/unsupported + error_type)
-Module C: Foundation for multi-teacher purification (candidate generation)
+Module C: Multi-teacher schema-aware purification → consolidated supervision
+Module D: Teacher conflict → contrastive candidates
 """
 
 import json
@@ -14,6 +15,7 @@ import argparse
 from typing import List, Dict, Any, Set, Tuple, Optional
 
 from deepseek_api import DeepSeekClient
+from teacher_clients import TeacherClient, TeacherConfig, load_teacher_pool
 from data_loader import (
     load_jsonl, linearize_sample, linearize_entities,
     linearize_relations, save_augmented, parse_entities, parse_relations,
@@ -23,92 +25,22 @@ from prompts import (
     VERIFICATION_PROMPTS,
     HARD_NEGATIVE_SCHEMA_PROMPTS,
 )
-from purification import DEFAULT_RELATION_CONSTRAINTS, purify_multi_teacher_output
+from purification import purify_multi_teacher_output, purify_teacher_outputs
+from schema import (
+    DEFAULT_ENTITY_TYPES, DEFAULT_RELATION_TYPES, DEFAULT_RELATION_CONSTRAINTS,
+    load_schema, is_schema_valid, schema_score, get_legacy_constraints,
+)
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ENTITY_TYPES = {"CROP", "VAR", "TRT", "GST", "GENE", "QTL", "MRK", "CHR", "BM", "CROSS", "ABS", "BIS"}
-DEFAULT_RELATION_TYPES = {"CON", "USE", "HAS", "AFF", "OCI", "LOI"}
-
-def derive_schema_from_data(data: list) -> dict:
-    """从训练数据自动推导 schema（实体类型、关系类型、类型约束）。
-
-    扫描所有样本的 entities 和 relations 字段，提取:
-    - 所有实体类型
-    - 所有关系类型
-    - 每种关系的 (head_type, tail_type) 组合
-    """
-    entity_types = set()
-    relation_types = set()
-    # relation -> set of (head_type, tail_type)
-    relation_combos = {}
-
-    for sample in data:
-        for e in sample.get("entities", []):
-            if e.get("label"):
-                entity_types.add(e["label"])
-        for r in sample.get("relations", []):
-            rel = r.get("label", "")
-            ht = r.get("head_type", "")
-            tt = r.get("tail_type", "")
-            if rel:
-                relation_types.add(rel)
-                if rel not in relation_combos:
-                    relation_combos[rel] = set()
-                if ht and tt:
-                    relation_combos[rel].add((ht, tt))
-
-    # 转换为 constraints 格式: {rel: {head: [types], tail: [types]}}
-    relation_constraints = {}
-    for rel, combos in relation_combos.items():
-        head_types = sorted(set(ht for ht, _ in combos))
-        tail_types = sorted(set(tt for _, tt in combos))
-        relation_constraints[rel] = {"head": head_types, "tail": tail_types}
-
-    logger.info(
-        f"Derived schema from data: {len(entity_types)} entity types, "
-        f"{len(relation_types)} relation types, "
-        f"{sum(len(v) for v in relation_combos.values())} relation type combinations"
-    )
-
-    return {
-        "entity_types": entity_types,
-        "relation_types": relation_types,
-        "relation_constraints": relation_constraints,
-    }
 
 
 def load_schema_from_config(config_path: str = None, data: list = None) -> dict:
-    """加载 schema 优先级: config 文件 > 数据推导 > 空。
+    """Load schema from config/data using centralized schema module.
 
-    Args:
-        config_path: 配置文件路径（可选）
-        data: 训练数据（用于自动推导 schema）
+    Priority: config file > data auto-detect > defaults.
     """
-    # 从数据推导（默认）
-    schema = derive_schema_from_data(data) if data else {
-        "entity_types": set(),
-        "relation_types": set(),
-        "relation_constraints": {},
-    }
-
-    # config 覆盖（如果提供）
-    if config_path and os.path.exists(config_path):
-        import yaml
-        with open(config_path, "r", encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-        s = cfg.get("schema", {})
-        if s.get("entity_types"):
-            schema["entity_types"] = set(s["entity_types"])
-            logger.info(f"Config override: {len(schema['entity_types'])} entity types")
-        if s.get("relation_types"):
-            schema["relation_types"] = set(s["relation_types"])
-            logger.info(f"Config override: {len(schema['relation_types'])} relation types")
-        if s.get("relation_constraints"):
-            schema["relation_constraints"] = s["relation_constraints"]
-            logger.info(f"Config override: {len(schema['relation_constraints'])} relation constraints")
-
-    return schema
+    return load_schema(config_path=config_path, data=data)
 
 
 def get_task_type(sample: Dict) -> str:
@@ -366,9 +298,9 @@ def generate_schema_hard_negatives_ner(
         try:
             explanation = client.generate(prompt)
             neg = dict(sample)
+            neg["task_type"] = "ner"
             neg["forward_reasoning"] = explanation
-            neg["backward_text"] = ""
-            neg["backward_pred"] = ""
+            neg["verify_examples"] = []
             neg["is_hard_negative"] = True
             neg["negative_type"] = "wrong_type"
             neg["is_consistent"] = False
@@ -420,9 +352,9 @@ def generate_schema_hard_negatives_re(
         try:
             explanation = client.generate(prompt)
             neg = dict(sample)
+            neg["task_type"] = "re"
             neg["forward_reasoning"] = explanation
-            neg["backward_text"] = ""
-            neg["backward_pred"] = ""
+            neg["verify_examples"] = []
             neg["is_hard_negative"] = True
             neg["negative_type"] = "schema_valid_hard"
             neg["is_consistent"] = False
@@ -472,93 +404,272 @@ def generate_multi_teacher_candidates(
 # Main Augmentation Pipeline
 # ============================================================
 
-def augment_sample_sprd(
-    client: DeepSeekClient,
+def _build_verify_examples(
     sample: Dict,
-    multi_teacher_clients: Optional[List[DeepSeekClient]] = None,
-    schema: dict = None,
-) -> Tuple[Dict, List[Dict]]:
-    """SPRD augmentation for a single sample.
+    task_type: str,
+    candidates: str,
+    candidate_meta: List[Dict],
+    verification_text: str,
+) -> List[Dict]:
+    """Parse batch verification output into per-candidate verify examples.
 
-    Module A: Generate schema-aware evidence
-    Module B: Verify candidates discriminatively
-    Module C: Multi-teacher candidates (optional)
-    Module D: Generate schema-valid hard negatives
+    Each example: verify_input = text + candidate, verify_target = [SUPPORTED] Yes/No + [EVIDENCE] + [ERROR_TYPE]
+    """
+    supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification_text, re.IGNORECASE)
+    evidence_spans = re.findall(r'\[EVIDENCE\]\s*(.*?)(?=\[|$)', verification_text, re.IGNORECASE)
+    error_types = re.findall(r'\[ERROR_TYPE\]\s*(\w+)', verification_text, re.IGNORECASE)
+
+    if not candidate_meta:
+        return []
+
+    examples = []
+    text = sample["text"]
+    total = min(len(supported_tags), len(candidate_meta))
+
+    for i in range(total):
+        meta = candidate_meta[i]
+        is_supported = supported_tags[i].strip().lower() == "yes"
+        evidence = evidence_spans[i].strip() if i < len(evidence_spans) else ""
+        error_type = error_types[i].strip() if i < len(error_types) else ("none" if is_supported else "unknown")
+
+        # Build candidate string
+        if task_type == "ner":
+            cand_str = f"[E] {meta.get('text', '')} [T] {meta.get('label', '')}"
+        else:
+            cand_str = (
+                f"[H] {meta.get('head', '')} [T] {meta.get('head_type', '')} "
+                f"[R] {meta.get('label', '')} [O] {meta.get('tail', '')} [T] {meta.get('tail_type', '')}"
+            )
+
+        verify_input = f"text: {text}\n[CANDIDATE] {cand_str}"
+        verify_target = f"[SUPPORTED] {'Yes' if is_supported else 'No'} [EVIDENCE] {evidence} [ERROR_TYPE] {error_type}"
+
+        examples.append({
+            "verify_input": verify_input,
+            "verify_target": verify_target,
+            "is_supported": is_supported,
+            "is_negative": meta.get("is_negative", False),
+            "negative_type": meta.get("negative_type", ""),
+            "expected": meta.get("expected", "yes"),
+        })
+
+    return examples
+
+
+def augment_one_task_with_multi_teachers(
+    sample: Dict,
+    task_type: str,
+    teachers: list,
+    schema: dict = None,
+) -> Dict:
+    """Multi-teacher augmentation for a single sample and task.
+
+    Each teacher independently generates evidence and verification.
+    Module C purifies multiple teacher outputs into consolidated supervision.
+
+    Args:
+        sample: raw sample dict
+        task_type: "ner" or "re"
+        teachers: list of TeacherClient or DeepSeekClient instances
+        schema: schema dict with entity_types, relation_types, relation_constraints
+
+    Returns:
+        augmented sample dict with teacher_outputs, purified_evidence, etc.
     """
     entity_types = schema["entity_types"] if schema else set(DEFAULT_ENTITY_TYPES)
     relation_types = schema["relation_types"] if schema else set(DEFAULT_RELATION_TYPES)
     relation_constraints = schema["relation_constraints"] if schema else DEFAULT_RELATION_CONSTRAINTS
 
-    task_type = get_task_type(sample)
+    # Generate candidate negatives once (shared across teachers)
+    if task_type == "ner":
+        candidates, candidate_meta = generate_candidate_negatives_ner(sample, entity_types)
+    else:
+        candidates, candidate_meta = generate_candidate_negatives_re(
+            sample, entity_types, relation_types, relation_constraints,
+        )
 
-    # Module A: Schema-aware evidence generation
+    # Each teacher generates evidence + verification independently
+    teacher_outputs = []
+    for teacher in teachers:
+        teacher_name = getattr(teacher, 'cfg', None)
+        if teacher_name:
+            teacher_name = teacher_name.name
+        else:
+            teacher_name = f"teacher_{len(teacher_outputs)}"
+
+        try:
+            evidence = generate_schema_evidence(teacher, sample, task_type)
+        except Exception as e:
+            logger.warning(f"[{teacher_name}] Evidence generation failed: {e}")
+            evidence = ""
+
+        try:
+            verification = verify_candidates(teacher, sample, task_type, candidates, candidate_meta)
+        except Exception as e:
+            logger.warning(f"[{teacher_name}] Verification failed: {e}")
+            verification = {"verification_text": "", "is_consistent": False}
+
+        # Parse teacher's output into structured entities/relations
+        if task_type == "ner":
+            parsed_entities = parse_entities(evidence) if evidence else []
+            parsed_relations = []
+        else:
+            parsed_entities = []
+            parsed_relations = parse_relations(evidence) if evidence else []
+
+        teacher_info = getattr(teacher, 'cfg', None)
+        teacher_outputs.append({
+            "teacher": teacher_name,
+            "model": teacher_info.model if teacher_info else "unknown",
+            "evidence": evidence,
+            "verification": verification.get("verification_text", ""),
+            "verification_consistent": verification.get("is_consistent", False),
+            "parsed_entities": parsed_entities,
+            "parsed_relations": parsed_relations,
+        })
+
+    # Module C: Purify teacher outputs into consolidated supervision
+    purified = purify_teacher_outputs(
+        teacher_outputs=teacher_outputs,
+        gold_entities=sample.get("entities", []),
+        gold_relations=sample.get("relations", []),
+        text=sample["text"],
+        task_type=task_type,
+        relation_constraints=relation_constraints,
+    )
+
+    # Build result
+    result = dict(sample)
+    result["task_type"] = task_type
+    result["teacher_outputs"] = teacher_outputs
+    result["purified_evidence"] = purified["purified_evidence"]
+    result["purified_entities"] = purified["purified_entities"]
+    result["purified_relations"] = purified["purified_relations"]
+    result["verification_examples"] = purified["verification_examples"]
+    result["contrastive_candidates"] = purified["contrastive_candidates"]
+    result["purification_report"] = purified["report"]
+    result["forward_reasoning"] = purified["purified_evidence"]
+    result["is_consistent"] = all(t.get("verification_consistent", False) for t in teacher_outputs)
+    result["is_hard_negative"] = False
+
+    return result
+
+
+def augment_sample_for_task(
+    client,
+    sample: Dict,
+    task_type: str,
+    multi_teacher_clients: Optional[list] = None,
+    schema: dict = None,
+) -> Tuple[Dict, List[Dict]]:
+    """SPRD augmentation for a single sample and a single task.
+
+    If multi_teacher_clients provided, uses multi-teacher pipeline.
+    Otherwise falls back to single-teacher mode.
+    """
+    entity_types = schema["entity_types"] if schema else set(DEFAULT_ENTITY_TYPES)
+    relation_types = schema["relation_types"] if schema else set(DEFAULT_RELATION_TYPES)
+    relation_constraints = schema["relation_constraints"] if schema else DEFAULT_RELATION_CONSTRAINTS
+
+    # Multi-teacher mode
+    if multi_teacher_clients and len(multi_teacher_clients) > 1:
+        result = augment_one_task_with_multi_teachers(sample, task_type, multi_teacher_clients, schema)
+        # Generate hard negatives using first teacher
+        if task_type == "ner":
+            hard_negatives = generate_schema_hard_negatives_ner(sample, client, entity_types)
+        else:
+            hard_negatives = generate_schema_hard_negatives_re(sample, client, entity_types, relation_types, relation_constraints)
+        return result, hard_negatives
+
+    # Single-teacher mode
     schema_evidence = generate_schema_evidence(client, sample, task_type)
 
-    # Module B: Bidirectional verification (discriminative)
     if task_type == "ner":
         candidates, candidate_meta = generate_candidate_negatives_ner(sample, entity_types)
     else:
         candidates, candidate_meta = generate_candidate_negatives_re(sample, entity_types, relation_types, relation_constraints)
 
     verification = verify_candidates(client, sample, task_type, candidates, candidate_meta)
+    verify_examples = _build_verify_examples(sample, task_type, candidates, candidate_meta, verification["verification_text"])
 
-    # Module C: Multi-teacher purification (if available)
-    multi_teacher_evidence = []
-    purified_entities, purified_relations = [], []
-    if multi_teacher_clients:
-        multi_teacher_evidence = generate_multi_teacher_candidates(
-            multi_teacher_clients, sample, task_type,
-        )
-        if multi_teacher_evidence:
-            purified_entities, purified_relations = purify_multi_teacher_output(
-                multi_teacher_evidence=multi_teacher_evidence,
-                original_text=sample["text"],
-                task_type=task_type,
-                gold_entities=sample.get("entities"),
-                gold_relations=sample.get("relations"),
-                relation_constraints=relation_constraints,
-            )
-
-    # Module D: Schema-valid hard negatives
     if task_type == "ner":
         hard_negatives = generate_schema_hard_negatives_ner(sample, client, entity_types)
     else:
         hard_negatives = generate_schema_hard_negatives_re(sample, client, entity_types, relation_types, relation_constraints)
 
-    # Build result
     result = dict(sample)
+    result["task_type"] = task_type
     result["forward_reasoning"] = schema_evidence
-    result["verification_reasoning"] = verification["verification_text"]
-    result["verification_pred"] = linearize_sample(sample)
+    result["verify_examples"] = verify_examples
     result["verification_consistent"] = verification["is_consistent"]
     result["is_consistent"] = verification["is_consistent"]
     result["is_hard_negative"] = False
-
-    # Multi-teacher data (for purification in training)
-    if multi_teacher_evidence:
-        result["multi_teacher_evidence"] = multi_teacher_evidence
-    if purified_entities:
-        result["purified_entities"] = purified_entities
-    if purified_relations:
-        result["purified_relations"] = purified_relations
+    result["teacher_outputs"] = [{
+        "teacher": "single",
+        "evidence": schema_evidence,
+        "verification": verification["verification_text"],
+    }]
+    result["purified_evidence"] = schema_evidence
+    result["contrastive_candidates"] = []
 
     return result, hard_negatives
+
+
+def augment_sample_sprd(
+    client,
+    sample: Dict,
+    multi_teacher_clients: Optional[list] = None,
+    schema: dict = None,
+) -> List[Tuple[Dict, List[Dict]]]:
+    """SPRD augmentation: generate separate augmented samples for each task.
+
+    A sample with both entities and relations produces:
+    - One NER augmented sample (NER evidence + NER verification)
+    - One RE augmented sample (RE evidence + RE verification)
+    """
+    results = []
+
+    if sample.get("entities"):
+        ner_result, ner_negs = augment_sample_for_task(
+            client, sample, "ner", multi_teacher_clients, schema,
+        )
+        results.append((ner_result, ner_negs))
+
+    if sample.get("relations"):
+        re_result, re_negs = augment_sample_for_task(
+            client, sample, "re", multi_teacher_clients, schema,
+        )
+        results.append((re_result, re_negs))
+
+    if not results:
+        ner_result, ner_negs = augment_sample_for_task(
+            client, sample, "ner", multi_teacher_clients, schema,
+        )
+        results.append((ner_result, ner_negs))
+
+    return results
 
 
 def augment_dataset_sprd(
     dataset_path: str,
     output_path: str,
-    api_key: str,
-    base_url: str = "https://api.deepseek.com",
-    model: str = "deepseek-chat",
-    temperature: float = 0.8,
-    max_tokens: int = 1024,
+    teachers: list = None,
+    client: DeepSeekClient = None,
     resume: bool = True,
     batch_size: int = 10,
-    multi_teacher: bool = False,
     schema: dict = None,
 ):
-    """SPRD augmentation pipeline for the full dataset."""
+    """SPRD augmentation pipeline for the full dataset.
+
+    Args:
+        dataset_path: path to raw dataset
+        output_path: path to save augmented data
+        teachers: list of TeacherClient instances (multi-teacher mode)
+        client: DeepSeekClient instance (single-teacher mode, used as fallback)
+        resume: whether to resume from checkpoint
+        batch_size: save checkpoint every N samples
+        schema: schema dict
+    """
     data = load_jsonl(dataset_path)
     start_idx = 0
     results = []
@@ -574,91 +685,107 @@ def augment_dataset_sprd(
             start_idx = len(data)
         logger.info(f"Resuming from index {start_idx} ({len(processed_texts)} texts already processed)")
 
-    # Initialize clients
-    client = DeepSeekClient(api_key=api_key, base_url=base_url, model=model)
+    # Determine mode
+    multi_teacher_clients = teachers if teachers and len(teachers) > 1 else None
+    primary_client = client or (teachers[0] if teachers else None)
+    if primary_client is None:
+        raise ValueError("No teacher client provided")
 
-    # Multi-teacher setup (Module C)
-    multi_teacher_clients = None
-    if multi_teacher:
-        # Use different temperature for diversity (temperature passed to generate(), not constructor)
-        multi_teacher_clients = [
-            DeepSeekClient(api_key=api_key, base_url=base_url, model=model),
-            DeepSeekClient(api_key=api_key, base_url=base_url, model=model),
-        ]
+    n_teachers = len(teachers) if teachers else 1
+    logger.info(f"Augmentation mode: {'multi-teacher' if multi_teacher_clients else 'single-teacher'} ({n_teachers} teachers)")
 
     for i in range(start_idx, len(data)):
         sample = data[i]
         try:
-            augmented, hard_negatives = augment_sample_sprd(
-                client, sample, multi_teacher_clients, schema=schema,
+            task_results = augment_sample_sprd(
+                primary_client, sample, multi_teacher_clients, schema=schema,
             )
-            results.append(augmented)
-            results.extend(hard_negatives)
+            for augmented, hard_negatives in task_results:
+                results.append(augmented)
+                results.extend(hard_negatives)
 
             if (i + 1) % batch_size == 0:
                 save_augmented(results, output_path)
                 logger.info(f"Processed {i + 1}/{len(data)}, saved checkpoint ({len(results)} total)")
 
             if (i + 1) % 100 == 0:
-                stats = client.get_stats()
-                logger.info(f"Stats: {stats}")
+                for t in (teachers or [primary_client]):
+                    stats = t.get_stats() if hasattr(t, 'get_stats') else {}
+                    logger.info(f"  {stats}")
 
         except Exception as e:
             logger.error(f"Error processing sample {i}: {e}")
-            result = dict(sample)
-            result["forward_reasoning"] = ""
-            result["verification_reasoning"] = ""
-            result["verification_pred"] = ""
-            result["verification_consistent"] = False
-            result["is_consistent"] = False
-            result["is_hard_negative"] = False
-            results.append(result)
+            for task_type in (["ner"] if not sample.get("relations") else ["ner", "re"]):
+                if task_type == "ner" and not sample.get("entities"):
+                    continue
+                result = dict(sample)
+                result["task_type"] = task_type
+                result["forward_reasoning"] = ""
+                result["verify_examples"] = []
+                result["verification_consistent"] = False
+                result["is_consistent"] = False
+                result["is_hard_negative"] = False
+                results.append(result)
 
     save_augmented(results, output_path)
-    stats = client.get_stats()
-    logger.info(f"Done. Total: {len(results)}, Stats: {stats}")
+    logger.info(f"Done. Total: {len(results)}")
     return results
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SPRD Augmentation Pipeline")
+    parser = argparse.ArgumentParser(description="SPRD Multi-Teacher Augmentation Pipeline")
     parser.add_argument("--dataset_path", type=str, required=True)
     parser.add_argument("--output_path", type=str, required=True)
-    parser.add_argument("--api_key", type=str, default=None)
+    parser.add_argument("--teachers_config", type=str, default=None,
+                        help="Path to teachers.yaml (multi-teacher mode)")
+    parser.add_argument("--mode", type=str, default="single_teacher",
+                        choices=["single_teacher", "multi_sample", "multi_teacher"],
+                        help="Augmentation mode")
+    parser.add_argument("--api_key", type=str, default=None,
+                        help="API key for single-teacher mode")
     parser.add_argument("--base_url", type=str, default="https://api.deepseek.com")
     parser.add_argument("--model", type=str, default="deepseek-chat")
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--batch_size", type=int, default=10)
     parser.add_argument("--resume", type=bool, default=True)
-    parser.add_argument("--multi_teacher", action="store_true",
-                        help="Enable multi-teacher candidate generation")
     parser.add_argument("--config", type=str, default=None,
-                        help="Config YAML path (for schema definition)")
+                        help="Schema config YAML path")
     args = parser.parse_args()
-
-    api_key = args.api_key or os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key:
-        raise ValueError("DEEPSEEK_API_KEY not set")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-    # 加载 schema 配置 (config > data auto-detect > defaults)
+    # Load schema
     data = load_jsonl(args.dataset_path)
     schema = load_schema_from_config(args.config, data=data)
     logger.info(f"Schema: {len(schema['entity_types'])} entity types, "
                 f"{len(schema['relation_types'])} relation types, "
                 f"{len(schema['relation_constraints'])} relation constraints")
 
+    # Initialize teachers based on mode
+    teachers = None
+    client = None
+
+    if args.mode in ("multi_teacher", "multi_sample") and args.teachers_config:
+        # Multi-teacher mode: load from config
+        teachers = load_teacher_pool(args.teachers_config, mode=args.mode)
+        client = teachers[0]  # primary client for hard negatives
+        logger.info(f"Loaded {len(teachers)} teachers from {args.teachers_config}")
+    else:
+        # Single-teacher mode
+        api_key = args.api_key or os.environ.get("DEEPSEEK_API_KEY")
+        if not api_key:
+            raise ValueError("DEEPSEEK_API_KEY not set (or use --teachers_config for multi-teacher)")
+        client = DeepSeekClient(api_key=api_key, base_url=args.base_url, model=args.model)
+        teachers = [client]
+        logger.info(f"Single-teacher mode: {args.model}")
+
     augment_dataset_sprd(
         dataset_path=args.dataset_path,
         output_path=args.output_path,
-        api_key=api_key,
-        base_url=args.base_url,
-        model=args.model,
-        temperature=args.temperature,
+        teachers=teachers,
+        client=client,
         resume=args.resume,
         batch_size=args.batch_size,
-        multi_teacher=args.multi_teacher,
         schema=schema,
     )
 

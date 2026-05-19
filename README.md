@@ -118,44 +118,53 @@
 原始文本 + 候选(含正确+错误) ──→ LLM 判断每个候选 ──→ supported/unsupported + error_type
 ```
 
-### 3.3 Module C: Schema-aware Purification（可选）
+### 3.3 Module C: Schema-aware Multi-teacher Purification
 
-> 来源: [Knowledge Purification](https://arxiv.org/abs/2602.01064)，多教师候选 + 四层净化。
+> 来源: [Knowledge Purification](https://arxiv.org/abs/2602.01064)，多教师输出 + 四层净化 + hard/soft 分层评分。
 
-| 净化层 | 规则 | 作用 |
-|--------|------|------|
-| Layer 1: 文本可定位 | 实体必须是原文连续 span | 过滤幻觉 |
-| Layer 2: Schema 合法 | 关系满足类型约束 | 过滤非法组合 |
-| Layer 3: 多教师一致 | 多数教师同意 | 过滤噪声 |
-| Layer 4: Gold 优先 | 不覆盖人工标注 | 保护监督信号 |
+**核心思想**: 多个教师独立生成 evidence 和 verification，Module C 将它们净化为一份 consolidated supervision 再蒸馏给学生。
 
-**当前状态**: 代码已实现（`src/purification.py`），但尚未跑多教师消融实验。论文中需补充:
+| 净化层 | 约束类型 | 规则 | 作用 |
+|--------|---------|------|------|
+| Layer 1: 文本可定位 | 硬约束 | 实体必须是原文连续 span | 过滤幻觉 |
+| Layer 2: Schema 合法 | 硬约束 | 关系满足 `allowed_patterns`（一关系多组合） | 过滤非法组合 |
+| Layer 3: 多教师一致 | 软评分 | 多数教师同意，按同意比例打分 | 过滤噪声 |
+| Layer 4: Gold 优先 | 硬约束 | 不覆盖人工标注 | 保护监督信号 |
+
+**Schema 分层**:
+- **硬约束**: 实体/关系类型必须合法，span 必须可定位，gold 不能被覆盖
+- **软约束**: 类型组合评分、触发词匹配、教师一致性——用于打分排序，不直接丢弃
+
+**Schema-invalid 负样本**: Layer 2 过滤掉的关系不会被丢弃，而是作为 Module D 的 `schema-invalid hard negative` 用于对比学习。
+
+**多教师消融**:
 ```
-Single Teacher → Multi-teacher Raw → Multi-teacher Purified
+Single Teacher → Multi-sample (同模型不同温度) → Multi-teacher Raw → Multi-teacher Purified
 ```
-的消融对比，否则 Module C 只能作为设计动机。
 
 ### 3.4 Module D: Quality-guided Contrastive RE Learning
 
-> 来源: [QCRD](https://arxiv.org/abs/2405.13014)，但做三个改进: RE 聚焦、schema-valid negatives、pairwise ranking。
+> 来源: [QCRD](https://arxiv.org/abs/2405.13014)，但做三个改进: RE 聚焦、schema-aware negatives、pairwise ranking。
 
-**负样本分类**（严格区分两类）:
+**负样本分类**（三类）:
 
 | 类型 | 定义 | 示例 | 用途 |
 |------|------|------|------|
-| Schema-violation | 类型组合本身非法 | VAR-HAS-BM（HAS 要求 VAR→TRT） | Schema 学习 |
-| Schema-valid unsupported | 类型组合合法，但文本不支持 | VAR-HAS-TRT，但文本未说该品种有该性状 | 对比学习 |
+| Schema-invalid | 类型组合本身非法 | VAR-HAS-BM（HAS 要求 tail 为 TRT） | Schema 边界学习 |
+| Schema-valid unsupported | 类型组合合法，但文本不支持 | VAR-HAS-抗倒伏，但文本未说该品种有此性状 | 证据判别学习 |
+| Teacher conflict | 多教师对同一 span/pair 给出不同标签 | 教师 A: TRT，教师 B: ABS | 易混标签区分 |
 
-**对比学习只用第二类**（schema-valid unsupported），因为:
-- Schema-violation 可以通过规则过滤，不需要对比学习
-- Schema-valid unsupported 需要语义判别能力，是 RE 的核心难点
+**对比学习重点**: 第 2、3 类（schema-valid unsupported + teacher conflict），因为:
+- Schema-invalid 可通过规则过滤
+- Schema-valid unsupported 需要语义判别能力，是 RE 核心难点
+- Teacher conflict 是多教师特有的高质量 hard negative
 
-**损失函数**: Pairwise ranking（替代不稳定的 MinMax）:
+**损失函数**: Pairwise ranking:
 ```
 L_contrastive = max(0, margin - s_pos + s_neg)
 ```
 
-**负样本来源**: 自对抗生成（早期学生快照高温采样），而非预计算的 hard negatives。
+**负样本来源**: 早期学生快照高温采样（自对抗）+ 多教师冲突（Module C 输出）。
 
 ---
 
@@ -164,26 +173,38 @@ L_contrastive = max(0, margin - s_pos + s_neg)
 ### 数据流
 
 ```
-原始样本 (gold labels) → predict + explain + forward + backward 任务
-增强样本 (is_consistent=True) → 合并增强字段到原始样本
-硬负样本 (is_hard_negative=True) → 从训练集中排除
+原始样本 (gold labels)
+  → 按 (text, task_type) 展开: 有实体 → NER 样本, 有关系 → RE 样本
+  → predict + explain + forward 任务
+
+增强样本 (is_consistent=True)
+  → purified_evidence 作为 explain/forward 训练目标
+  → verify_examples 展开为 verify_ner / verify_re 任务
+  → contrastive_candidates 用于 Module D 对比学习
+
+硬负样本 (is_hard_negative=True)
+  → 不进入 predict/explain/forward loss
+  → 进入 verify loss (判断为 unsupported)
 ```
 
-### 硬负样本处理策略
+### 任务类型
 
-硬负样本 **不参与训练**:
-- 它们的 `entities` 是 gold（正确），`forward_reasoning` 是错误解释
-- 混入 predict: 与原始样本重复（无额外信号）
-- 混入 explain/forward: 错误解释污染证据学习
-- 自对抗对比学习会动态生成负样本，无需预计算
+| 任务 | 输入 | 输出 | 作用 |
+|------|------|------|------|
+| `predict_ner/re` | text | 实体/关系 | 主任务 |
+| `explain_ner/re` | text | purified evidence | 证据蒸馏 |
+| `forward_ner/re` | text | purified evidence | 前向推理 |
+| `verify_ner/re` | text + candidate | supported/unsupported | 候选验证 |
+| `contrastive` | text | evidence (ranking) | 对比学习 |
 
 ### 数据质量过滤
 
 | 层级 | 规则 | 作用 |
 |------|------|------|
-| 硬负隔离 | `is_hard_negative=True` 的样本排除 | 防止错误解释污染 |
+| 硬负隔离 | `is_hard_negative=True` 进 verify loss，不进 predict | 防止错误解释污染 |
 | 一致性过滤 | `is_consistent=True` 才合并增强字段 | 只用验证通过的增强 |
 | 质量门槛 | `forward_reasoning` < 20 字符的跳过 | 过滤空洞/截断证据 |
+| Schema 评分 | 多教师净化用 hard/soft 分层评分 | 不因 schema 过窄误杀 |
 
 ---
 
@@ -261,22 +282,36 @@ pip install transformers datasets peft accelerate sentencepiece protobuf openai 
 python src/augment_sprd.py \
   --dataset_path dataset/train.json \
   --output_path dataset/train_augmented_sprd.json \
-  --config configs/qwen7b_sprd.yaml
+  --config configs/schema.yaml \
+  --mode single_teacher
 
 # 多教师增强 (Module A + B + C + D)
 python src/augment_sprd.py \
   --dataset_path dataset/train.json \
   --output_path dataset/train_augmented_sprd.json \
-  --config configs/qwen7b_sprd.yaml \
-  --multi_teacher
+  --config configs/schema.yaml \
+  --teachers_config configs/teachers.yaml \
+  --mode multi_teacher
+
+# 多采样增强 (同模型不同温度)
+python src/augment_sprd.py \
+  --dataset_path dataset/train.json \
+  --output_path dataset/train_augmented_sprd.json \
+  --config configs/schema.yaml \
+  --teachers_config configs/teachers.yaml \
+  --mode multi_sample
 ```
 
-Schema 自动推导: 增强脚本会自动从 `dataset/train.json` 推导实体类型、关系类型和合法类型组合。如需覆盖，在 `--config` 的 `schema` 段自定义。
+**配置说明**:
+- `configs/schema.yaml`: 实体/关系类型定义 + `allowed_patterns`（一关系多组合）
+- `configs/teachers.yaml`: 教师池配置（多 provider / 多温度）
+- Schema 自动推导: 从 `dataset/train.json` 推导实际出现的类型组合，与 YAML 配置合并
 
 生成内容:
 - Module A: Schema-aware 结构化证据
-- Module B: 判别式验证结果
-- Module D: Schema-valid hard negatives
+- Module B: 判别式验证结果（verify_examples）
+- Module C: 多教师净化输出（purified_evidence + contrastive_candidates）
+- Module D: Schema-valid hard negatives + teacher conflict negatives
 
 ### Step 2: SPRD 训练
 
@@ -359,36 +394,44 @@ bash run_baselines.sh  # 运行所有 baselines
 | ABS | 非生物胁迫 | 干旱胁迫 |
 | BIS | 生物胁迫 | 螟虫、蚜虫 |
 
-### 关系类型 (6 种，Schema 自动推导)
+### 关系类型 (6 种，一关系多组合)
 
-关系类型本身只有 6 种（CON, USE, HAS, AFF, OCI, LOI），但每种关系允许的实体类型组合远不止 6 种。例如 AFF（影响）关系有 36 种合法的 (head_type, tail_type) 组合，LOI 有 37 种，CON 有 38 种。
+关系类型只有 6 种（CON, USE, HAS, AFF, OCI, LOI），但每种关系通过 `allowed_patterns` 支持多种实体类型组合。例如 AFF（影响）关系允许 `ABS/BIS/GENE/MRK/QTL → TRT`。
 
-**Schema 自动推导**: 运行数据增强时，`derive_schema_from_data()` 会自动扫描训练数据，提取所有实体类型、关系类型以及每种关系下的合法 (head_type, tail_type) 组合。无需手动列举——数据中有多少种组合，就自动支持多少种。
-
-**优先级**: 配置文件 > 数据推导 > 空默认值。如果配置文件的 `schema` 段有定义，优先使用配置；否则从训练数据自动推导。
-
-| 标签 | 含义 | 示例组合 (部分) | 示例 |
-|------|------|-----------------|------|
-| CON | 包含 | VAR→CROP, GENE→GENE, MRK→QTL ... | 晋谷21号属于谷子 |
-| USE | 采用 | VAR→BM, CROP→BM, GENE→BM ... | 晋谷21号采用杂交育种 |
-| HAS | 具有 | VAR→TRT, CROP→TRT, VAR→ABS ... | 晋谷21号具有抗倒伏 |
-| AFF | 影响 | ABS→TRT, GENE→TRT, BIS→TRT ... | 干旱胁迫影响产量 |
-| OCI | 发生于 | TRT→GST, ABS→GST, GENE→GST ... | 千粒重测定于成熟期 |
-| LOI | 定位于 | MRK→CHR, QTL→CHR, GENE→CHR ... | SSR定位于Chr2 |
-
-**自定义 Schema** (可选): 在配置文件的 `schema` 段覆盖自动推导结果:
+**Schema 配置** (`configs/schema.yaml`):
 ```yaml
-schema:
-  entity_types: [CROP, VAR, GENE, ...]     # 按数据集定义
-  relation_types: [CON, USE, HAS, ...]     # 按数据集定义
-  relation_constraints:                     # 每种关系允许的 head/tail 类型
-    CON:
-      head: [VAR, GENE]
-      tail: [CROP, GENE, CHR]
-    # ... 添加更多关系约束
+relation_types:
+  AFF:
+    name: affects
+    allowed_patterns:
+      - head: [ABS, BIS]      # 胁迫影响性状
+        tail: [TRT]
+      - head: [GENE, MRK, QTL]  # 基因/标记/QTL影响性状
+        tail: [TRT]
+    triggers: ["影响", "调控", "关联", "控制", "导致"]
 ```
 
-> **注意**: 上表仅列出部分组合示例。实际数据集（如 MGBIE）中 6 种关系共包含约 180 种合法的实体类型组合，远超手动列举的 15 种。自动推导确保不遗漏。
+**三层 Schema**:
+| 层级 | 内容 | 约束类型 |
+|------|------|---------|
+| Level 1 | 标签集合 (12 实体 + 6 关系) | 硬约束 |
+| Level 2 | `allowed_patterns` (一关系多组合) | 硬约束 |
+| Level 3 | 触发词、训练集频次 | 软评分 |
+
+**Schema 自动推导**: 运行数据增强时，`load_schema()` 会自动扫描训练数据，提取所有实体类型、关系类型以及每种关系下的合法 (head_type, tail_type) 组合，与 `configs/schema.yaml` 合并。
+
+**优先级**: YAML 配置 > 数据推导 > 默认值。
+
+| 标签 | 含义 | allowed_patterns | 示例 |
+|------|------|-----------------|------|
+| CON | 包含 | VAR/CROSS → CROP | 晋谷21号属于谷子 |
+| USE | 采用 | VAR/CROP/CROSS → BM | 晋谷21号采用杂交育种 |
+| HAS | 具有 | VAR/CROP/CROSS → TRT | 晋谷21号具有抗倒伏 |
+| AFF | 影响 | ABS/BIS → TRT, GENE/MRK/QTL → TRT | 干旱胁迫影响产量 |
+| OCI | 发生于 | TRT/ABS/BIS → GST | 千粒重测定于成熟期 |
+| LOI | 定位于 | MRK/QTL/GENE → CHR/QTL | SSR定位于Chr2 |
+
+> 实际数据集中 6 种关系共包含约 180 种合法的实体类型组合。自动推导 + `allowed_patterns` 确保不遗漏。
 
 ---
 
@@ -398,22 +441,26 @@ schema:
 SPRD/
 ├── configs/
 │   ├── qwen7b_sprd.yaml          # SPRD 主配置 (推荐)
-│   ├── t5_large_contrastive.yaml  # T5-large + LoRA + 对比学习
-│   ├── qwen7b_vanilla.yaml        # Vanilla baseline
-│   └── ...                        # 其他 legacy 配置
+│   ├── schema.yaml               # Schema 定义 (实体/关系/allowed_patterns/触发词)
+│   ├── teachers.yaml             # 多教师池配置 (provider/model/temperature)
+│   ├── t5_large_contrastive.yaml # T5-large + LoRA + 对比学习
+│   ├── qwen7b_vanilla.yaml       # Vanilla baseline
+│   └── ...                       # 其他 legacy 配置
 ├── dataset/
-│   ├── train.json                 # 原始训练数据 (1000 条)
-│   ├── val.json                   # 验证集 (400 条)
-│   └── test.json                  # 测试集 (600 条)
+│   ├── train.json                # 原始训练数据 (1000 条)
+│   ├── val.json                  # 验证集 (400 条)
+│   └── test.json                 # 测试集 (600 条)
 ├── prompts/
-│   └── schema_evidence.py         # Module A+B 提示词
+│   └── schema_evidence.py        # Module A+B 提示词
 ├── src/
-│   ├── augment_sprd.py            # SPRD 数据增强 (Module A+B+D)
-│   ├── purification.py            # Module C: 四层净化
-│   ├── model_utils.py             # SPRDTrainer + 对比学习
-│   ├── train.py                   # 训练脚本
-│   ├── evaluate.py                # 评估脚本
-│   └── metrics.py                 # IE 指标计算
+│   ├── augment_sprd.py           # SPRD 数据增强 (Module A+B+C+D)
+│   ├── schema.py                 # Schema 模块 (多模式验证 + 硬/软约束)
+│   ├── teacher_clients.py        # 多教师 API 客户端
+│   ├── purification.py           # Module C: 四层净化 (硬/软评分)
+│   ├── model_utils.py            # SPRDTrainer + 对比学习
+│   ├── train.py                  # 训练脚本
+│   ├── evaluate.py               # 评估脚本
+│   └── metrics.py                # IE 指标计算
 └── scripts/
     └── augment.sh / train_combined.sh / evaluate.sh
 ```

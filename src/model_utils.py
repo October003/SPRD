@@ -197,7 +197,7 @@ class CausalLMDataCollator:
         # pred group - exclude all auxiliary task fields
         pred_features = []
         for f in features:
-            pf = {k: v for k, v in f.items() if not k.startswith(("expl_", "fr_", "br_", "cl_pos_", "cl_neg_", "codi_student_", "task_type"))}
+            pf = {k: v for k, v in f.items() if not k.startswith(("expl_", "fr_", "br_", "vr_", "cl_pos_", "cl_neg_", "codi_student_", "task_type"))}
             pred_features.append(pf)
         result["pred"] = self._collate_single(pred_features)
 
@@ -242,6 +242,20 @@ class CausalLMDataCollator:
                     br_features.append(ef)
             if br_features:
                 result["br"] = self._collate_single(br_features)
+
+        # vr group (verify task - Module B)
+        if any("vr_input_ids" in f for f in features):
+            vr_features = []
+            for f in features:
+                ef = {
+                    "input_ids": f.get("vr_input_ids"),
+                    "attention_mask": f.get("vr_attention_mask"),
+                    "labels": f.get("vr_labels"),
+                }
+                if ef["input_ids"] is not None:
+                    vr_features.append(ef)
+            if vr_features:
+                result["vr"] = self._collate_single(vr_features)
 
         # contrastive positive group
         if any("cl_pos_input_ids" in f for f in features):
@@ -350,6 +364,14 @@ class CausalLMTrainer(Trainer):
 
         if reasoning_count > 0:
             loss += self.gamma * reasoning_loss / reasoning_count
+
+        # Verify task (Module B)
+        if "vr" in inputs:
+            vr_outputs = model(**inputs["vr"])
+            loss += self.gamma * self._reduce_loss(vr_outputs.loss)
+            del vr_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
 
         if return_outputs:
             return loss, {"pred": pred_outputs}
@@ -877,13 +899,15 @@ class SPRDTrainer(CausalLMTrainer):
 
     @staticmethod
     def _split_batch_by_task(task_types):
-        ner_indices, re_indices = [], []
+        ner_indices, re_indices, verify_indices = [], [], []
         for i, t in enumerate(task_types):
-            if t == "ner":
+            if t == "verify_ner" or t == "verify_re":
+                verify_indices.append(i)
+            elif t == "ner":
                 ner_indices.append(i)
             else:
                 re_indices.append(i)
-        return ner_indices, re_indices
+        return ner_indices, re_indices, verify_indices
 
     @staticmethod
     def _slice_inputs(inputs, indices):
@@ -930,6 +954,14 @@ class SPRDTrainer(CausalLMTrainer):
 
         if reasoning_count > 0:
             loss += gamma * reasoning_loss / reasoning_count
+
+        # Verify task (Module B): candidate verification loss
+        if "vr" in inputs:
+            vr_outputs = model(**inputs["vr"])
+            loss += gamma * self._reduce_loss(vr_outputs.loss)
+            del vr_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
 
         if return_outputs:
             return loss, {"pred": pred_outputs}
@@ -981,11 +1013,12 @@ class SPRDTrainer(CausalLMTrainer):
         return generated
 
     def _loss_combined(self, model, inputs, return_outputs=False):
-        """Task-specific combined loss: NER and RE use different weights.
+        """Task-specific combined loss: NER, RE, and verify tasks use different weights.
 
         Splits the batch by task_type and applies:
-        - NER: ner_alpha·L_pred + ner_beta·L_evidence + ner_gamma·L_verify
-        - RE:  re_alpha·L_pred + re_beta·L_evidence + re_gamma·L_verify
+        - NER: ner_alpha·L_pred + ner_beta·L_evidence + ner_gamma·(L_forward + L_verify)
+        - RE:  re_alpha·L_pred + re_beta·L_evidence + re_gamma·(L_forward + L_verify)
+        - verify_*: gamma·L_verify (verify-only, no predict/explain)
         """
         # task_type stored by collator at batch level (not in model inputs)
         task_types = inputs.get("task_type") or inputs["pred"].get("task_type")
@@ -994,17 +1027,13 @@ class SPRDTrainer(CausalLMTrainer):
                 model, inputs, self.re_alpha, self.re_beta, self.re_gamma, return_outputs
             )
 
-        ner_idx, re_idx = self._split_batch_by_task(task_types)
-        n_ner, n_re = len(ner_idx), len(re_idx)
-        total = n_ner + n_re
+        ner_idx, re_idx, verify_idx = self._split_batch_by_task(task_types)
+        n_ner, n_re, n_verify = len(ner_idx), len(re_idx), len(verify_idx)
+        total = n_ner + n_re + n_verify
 
-        if n_ner == 0:
+        if total == 0:
             return self._loss_with_weights(
                 model, inputs, self.re_alpha, self.re_beta, self.re_gamma, return_outputs
-            )
-        if n_re == 0:
-            return self._loss_with_weights(
-                model, inputs, self.ner_alpha, self.ner_beta, self.ner_gamma, return_outputs
             )
 
         # Mixed batch: split by task, apply per-task weights, combine proportionally
@@ -1014,7 +1043,10 @@ class SPRDTrainer(CausalLMTrainer):
         for indices, alpha, beta, gamma in [
             (ner_idx, self.ner_alpha, self.ner_beta, self.ner_gamma),
             (re_idx, self.re_alpha, self.re_beta, self.re_gamma),
+            (verify_idx, 0.0, 0.0, self.re_gamma),  # verify: only verify loss, no predict/explain
         ]:
+            if not indices:
+                continue
             sub_inputs = {}
             for key in inputs:
                 if isinstance(inputs[key], dict):

@@ -260,19 +260,25 @@ def _apply_chat_template(tokenizer, texts, has_chat_template=True):
 
 
 def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len, pipeline_re=False, has_chat_template=True, codi_enabled=False, codi_num_thoughts=6):
-    """Tokenize for CausalLM combined mode: predict + explain + forward + backward tasks."""
+    """Tokenize for CausalLM combined mode: predict + explain + forward + verify tasks."""
     inputs = examples["text"]
     linearized = examples["linearized"]
     task_types = examples["task_type"]
     all_entities = examples.get("entities", [None] * len(inputs))
     all_relations = examples.get("relations", [None] * len(inputs))
 
-    # Predict task
+    # Separate verify samples from standard samples
+    is_verify = [t.startswith("verify_") for t in task_types]
+
+    # Predict task — skip verify samples
     if pipeline_re:
         predict_texts = []
         pipeline_labels = []
-        for inp, t, ents, rels, lin in zip(inputs, task_types, all_entities, all_relations, linearized):
-            if t == "re" and ents:
+        for inp, t, ents, rels, lin, iv in zip(inputs, task_types, all_entities, all_relations, linearized, is_verify):
+            if iv:
+                predict_texts.append("")
+                pipeline_labels.append("")
+            elif t == "re" and ents:
                 entity_str = " ".join([f"[E] {e['text']} [T] {e['label']}" for e in ents])
                 predict_texts.append(f"predict_re: {inp} [SEP] {entity_str}")
                 if rels:
@@ -284,11 +290,15 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
                 predict_texts.append(f"predict_{t}: {inp}")
                 pipeline_labels.append(lin)
     else:
-        predict_texts = [f"predict_{t}: {inp}" for inp, t in zip(inputs, task_types)]
-        pipeline_labels = list(linearized)
+        predict_texts = ["" if iv else f"predict_{t}: {inp}" for inp, t, iv in zip(inputs, task_types, is_verify)]
+        pipeline_labels = ["" if iv else lin for lin, iv in zip(linearized, is_verify)]
 
     predict_texts = _apply_chat_template(tokenizer, predict_texts, has_chat_template)
     pred_enc = _causal_tokenize_pair(tokenizer, predict_texts, pipeline_labels, max_input_len, max_output_len)
+    # Mask labels for verify samples
+    for i in range(len(pred_enc["labels"])):
+        if is_verify[i]:
+            pred_enc["labels"][i] = [-100] * len(pred_enc["labels"][i])
 
     model_inputs = {
         "input_ids": pred_enc["input_ids"],
@@ -296,50 +306,57 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
         "labels": pred_enc["labels"],
     }
 
-    # Explain task
-    explain_texts = [f"explain_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    # Explain task — skip verify samples
+    explain_texts = ["" if iv else f"explain_{t}: {inp}" for inp, t, iv in zip(inputs, task_types, is_verify)]
     explain_texts = _apply_chat_template(tokenizer, explain_texts, has_chat_template)
     rationales = _fill_none(examples.get("forward_reasoning"), linearized)
+    rationales = ["" if iv else r for r, iv in zip(rationales, is_verify)]
     expl_enc = _causal_tokenize_pair(tokenizer, explain_texts, rationales, max_input_len, max_output_len)
+    for i in range(len(expl_enc["labels"])):
+        if is_verify[i]:
+            expl_enc["labels"][i] = [-100] * len(expl_enc["labels"][i])
     model_inputs["expl_input_ids"] = expl_enc["input_ids"]
     model_inputs["expl_attention_mask"] = expl_enc["attention_mask"]
     model_inputs["expl_labels"] = expl_enc["labels"]
 
-    # Forward reasoning task
-    forward_texts = [f"forward_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    # Forward reasoning task — skip verify samples
+    forward_texts = ["" if iv else f"forward_{t}: {inp}" for inp, t, iv in zip(inputs, task_types, is_verify)]
     forward_texts = _apply_chat_template(tokenizer, forward_texts, has_chat_template)
     forward_reasoning = _fill_none(examples.get("forward_reasoning"), linearized)
+    forward_reasoning = ["" if iv else fr for fr, iv in zip(forward_reasoning, is_verify)]
     fr_enc = _causal_tokenize_pair(tokenizer, forward_texts, forward_reasoning, max_input_len, max_output_len)
+    for i in range(len(fr_enc["labels"])):
+        if is_verify[i]:
+            fr_enc["labels"][i] = [-100] * len(fr_enc["labels"][i])
     model_inputs["fr_input_ids"] = fr_enc["input_ids"]
     model_inputs["fr_attention_mask"] = fr_enc["attention_mask"]
     model_inputs["fr_labels"] = fr_enc["labels"]
 
-    # Verification task — skip samples with empty verification_reasoning
-    backward_texts = _fill_none(examples.get("verification_reasoning", examples.get("backward_text")), [""] * len(inputs))
-    backward_preds = _fill_none(examples.get("verification_pred", examples.get("backward_pred")), [""] * len(inputs))
-    has_backward = [bool(bt and bt.strip()) for bt in backward_texts]
-    br_texts = [f"backward_{t}: {bt}" if hb else "" for bt, t, hb in zip(backward_texts, task_types, has_backward)]
-    br_texts = _apply_chat_template(tokenizer, br_texts, has_chat_template)
-    br_enc = _causal_tokenize_pair(tokenizer, br_texts, backward_preds, max_input_len, max_output_len)
-    # Mask labels for samples without backward text so they don't contribute to loss
-    for i in range(len(br_enc["labels"])):
-        if not has_backward[i]:
-            br_enc["labels"][i] = [-100] * len(br_enc["labels"][i])
-    model_inputs["br_input_ids"] = br_enc["input_ids"]
-    model_inputs["br_attention_mask"] = br_enc["attention_mask"]
-    model_inputs["br_labels"] = br_enc["labels"]
+    # Verify task (Module B): verify_input → verify_target
+    # For verify_* samples, this is the primary task
+    # For standard samples, this is an auxiliary task (skip if no verify data)
+    verify_inputs_raw = examples.get("verify_input", [""] * len(inputs))
+    verify_targets_raw = examples.get("verify_target", [""] * len(inputs))
+    has_verify = [bool(vi and vi.strip()) for vi in verify_inputs_raw]
+    vr_texts = [f"{t}: {vi}" if hv else "" for t, vi, hv in zip(task_types, verify_inputs_raw, has_verify)]
+    vr_texts = _apply_chat_template(tokenizer, vr_texts, has_chat_template)
+    vr_enc = _causal_tokenize_pair(tokenizer, vr_texts, verify_targets_raw, max_input_len, max_output_len)
+    for i in range(len(vr_enc["labels"])):
+        if not has_verify[i]:
+            vr_enc["labels"][i] = [-100] * len(vr_enc["labels"][i])
+    model_inputs["vr_input_ids"] = vr_enc["input_ids"]
+    model_inputs["vr_attention_mask"] = vr_enc["attention_mask"]
+    model_inputs["vr_labels"] = vr_enc["labels"]
 
     # Contrastive learning: RE-only, positive samples (forward_reasoning -> linearized)
+    # Only for non-verify samples
     forward_reasonings = _fill_none(examples.get("forward_reasoning"), [""] * len(inputs))
-    # Only include RE samples in contrastive learning (Module D: RE-focused)
-    re_mask = [t == "re" and bool(fr and fr.strip()) for t, fr in zip(task_types, forward_reasonings)]
+    re_mask = [t == "re" and not iv and bool(fr and fr.strip()) for t, fr, iv in zip(task_types, forward_reasonings, is_verify)]
     has_contrastive = any(re_mask)
     if has_contrastive:
-        # Create contrastive pairs only for RE samples; NER samples get dummy (empty) entries
         cl_pos_texts = [f"contrastive: {inp}" if mask else "" for inp, mask in zip(inputs, re_mask)]
         cl_pos_texts = _apply_chat_template(tokenizer, cl_pos_texts, has_chat_template)
         cl_pos_enc = _causal_tokenize_pair(tokenizer, cl_pos_texts, forward_reasonings, max_input_len, max_output_len)
-        # Mask labels for non-RE samples so they don't contribute to contrastive loss
         for i in range(len(cl_pos_enc["labels"])):
             if not re_mask[i]:
                 cl_pos_enc["labels"][i] = [-100] * len(cl_pos_enc["labels"][i])
@@ -347,26 +364,27 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
         model_inputs["cl_pos_attention_mask"] = cl_pos_enc["attention_mask"]
         model_inputs["cl_pos_labels"] = cl_pos_enc["labels"]
 
-        # Negative samples will be generated dynamically during training (self-adversarial)
-        # Store original inputs for negative generation (only RE samples)
         model_inputs["cl_neg_input_ids"] = pred_enc["input_ids"]
         model_inputs["cl_neg_attention_mask"] = pred_enc["attention_mask"]
         model_inputs["cl_neg_labels"] = pred_enc["labels"]
 
     # CODI: Student 任务 (隐空间推理)
-    # 输入: "predict_{t}: {text} <bot> <ct> <ct> ... <ct> <eot>"
-    # 输出: linearized (与 predict 任务相同)
     if codi_enabled:
         ct_token = " <ct>" * codi_num_thoughts
         codi_student_texts = []
-        for inp, t, ents in zip(inputs, task_types, all_entities):
-            if t == "re" and pipeline_re and ents:
+        for inp, t, ents, iv in zip(inputs, task_types, all_entities, is_verify):
+            if iv:
+                codi_student_texts.append("")
+            elif t == "re" and pipeline_re and ents:
                 entity_str = " ".join([f"[E] {e['text']} [T] {e['label']}" for e in ents])
                 codi_student_texts.append(f"predict_re: {inp} [SEP] {entity_str} <bot>{ct_token} <eot>")
             else:
                 codi_student_texts.append(f"predict_{t}: {inp} <bot>{ct_token} <eot>")
         codi_student_texts = _apply_chat_template(tokenizer, codi_student_texts, has_chat_template)
         codi_enc = _causal_tokenize_pair(tokenizer, codi_student_texts, pipeline_labels, max_input_len, max_output_len)
+        for i in range(len(codi_enc["labels"])):
+            if is_verify[i]:
+                codi_enc["labels"][i] = [-100] * len(codi_enc["labels"][i])
         model_inputs["codi_student_input_ids"] = codi_enc["input_ids"]
         model_inputs["codi_student_attention_mask"] = codi_enc["attention_mask"]
         model_inputs["codi_student_labels"] = codi_enc["labels"]
@@ -460,13 +478,9 @@ def main():
         logger.info(f"Loading augmented data from {cfg.augmented_path}")
         augmented = load_augmented(cfg.augmented_path)
 
-        # Separate consistent, inconsistent, and hard negatives
-        # Hard negatives are excluded from training: their entities are correct (gold)
-        # but their forward_reasoning is intentionally wrong (explains why wrong annotation is wrong).
-        # Including them would: (1) duplicate predict signal, (2) corrupt explain/forward tasks.
-        # Self-adversarial contrastive learning generates its own negatives dynamically.
+        # Separate consistent and hard negatives
         consistent = [s for s in augmented if s.get("is_consistent", True) and not s.get("is_hard_negative", False)]
-        hard_negatives = [s for s in augmented if s.get("is_hard_negative", False)]
+        hard_negatives_list = [s for s in augmented if s.get("is_hard_negative", False)]
 
         # Quality masking: filter augmented samples with poor evidence
         MIN_EVIDENCE_LEN = 20
@@ -481,7 +495,7 @@ def main():
         consistent = quality_consistent
         if skipped_quality:
             logger.info(f"Quality masking: skipped {skipped_quality} samples with evidence < {MIN_EVIDENCE_LEN} chars")
-        logger.info(f"Consistent: {len(consistent)}, Hard negatives: {len(hard_negatives)} (excluded from training)")
+        logger.info(f"Consistent: {len(consistent)}, Hard negatives: {len(hard_negatives_list)}")
 
         # Regenerate linearized for all augmented samples
         for s in augmented:
@@ -489,8 +503,11 @@ def main():
             if "task_type" not in s:
                 s["task_type"] = "ner" if not s.get("relations") else "re"
 
-        # Build lookup for consistent augmented samples
-        aug_by_text = {s["text"]: s for s in consistent}
+        # Build lookup by (text, task_type) — each task gets its own augmented evidence
+        aug_by_key = {}
+        for s in consistent:
+            key = (s["text"], s.get("task_type", "ner"))
+            aug_by_key[key] = s
 
         # Generate simple structured evidence from gold labels
         def _simple_evidence_ner(sample):
@@ -505,47 +522,90 @@ def main():
                 parts.append(f"[HEAD] {r['head']} ([TYPE] {r['head_type']})\n[RELATION] {r['label']}\n[TAIL] {r['tail']} ([TYPE] {r['tail_type']})\n[EVIDENCE] {r['head']} ... {r['tail']}\n[TRIGGER] {r['label']}\n[HEAD_ROLE] subject\n[TAIL_ROLE] object\n[SCHEMA] {r['label']} relation")
             return "\n\n".join(parts)
 
-        # Strategy: ALL original samples → prediction task + basic distillation
-        # Consistent augmented → rich distillation signal
-        # Hard negatives → excluded (self-adversarial generates negatives dynamically)
         from datasets import Dataset
-        import random
 
         original_list = [s for s in dataset["train"]]
         merged = []
         replaced = 0
 
         for s in original_list:
-            if s["text"] in aug_by_text:
-                # Keep original annotations, only merge auxiliary signals from augmented
-                aug = aug_by_text[s["text"]]
-                fwd = aug.get("forward_reasoning", "")
-                # If Module C purification produced results, append them to evidence
-                purified_ents = aug.get("purified_entities", [])
-                purified_rels = aug.get("purified_relations", [])
-                if purified_ents or purified_rels:
-                    purified_parts = []
-                    for e in purified_ents:
-                        purified_parts.append(f"[PURIFIED_ENTITY] {e['text']} [TYPE] {e['label']}")
-                    for r in purified_rels:
-                        purified_parts.append(f"[PURIFIED_RELATION] {r['head']} --{r.get('label','')}--> {r['tail']}")
-                    fwd = fwd + "\n\n[PURIFIED_OUTPUT]\n" + "\n".join(purified_parts)
-                s["forward_reasoning"] = fwd
-                # Support both new (verification_*) and old (backward_*) field names
-                s["verification_reasoning"] = aug.get("verification_reasoning", aug.get("backward_text", ""))
-                s["verification_pred"] = aug.get("verification_pred", aug.get("backward_pred", ""))
-                merged.append(s)
-                replaced += 1
+            # Determine task types for this sample
+            has_entities = bool(s.get("entities"))
+            has_relations = bool(s.get("relations"))
+            tasks = []
+            if has_entities:
+                tasks.append("ner")
+            if has_relations:
+                tasks.append("re")
+
+            for task_type in tasks:
+                key = (s["text"], task_type)
+                new_s = dict(s)
+                new_s["task_type"] = task_type
+                new_s["linearized"] = linearize_sample(s, pipeline=cfg.pipeline_re) if task_type == "re" and cfg.pipeline_re else (
+                    linearize_entities(s.get("entities", [])) if task_type == "ner" else linearize_relations(s.get("relations", []))
+                )
+
+                if key in aug_by_key:
+                    aug = aug_by_key[key]
+                    # Module C: purified evidence is the primary training target for explain task
+                    purified_evidence = aug.get("purified_evidence", "")
+                    fwd = purified_evidence if purified_evidence else aug.get("forward_reasoning", "")
+                    new_s["forward_reasoning"] = fwd
+                    # Module B: flatten verify examples into separate training instances
+                    new_s["verify_examples"] = aug.get("verify_examples", [])
+                    new_s["verification_consistent"] = aug.get("verification_consistent", True)
+                    # Module D: contrastive candidates from teacher conflicts
+                    new_s["contrastive_candidates"] = aug.get("contrastive_candidates", [])
+                    merged.append(new_s)
+                    replaced += 1
+
+                    # Flatten verify examples as separate training samples
+                    for vex in aug.get("verify_examples", []):
+                        verify_s = dict(new_s)
+                        verify_s["task_type"] = f"verify_{task_type}"
+                        verify_s["verify_input"] = vex["verify_input"]
+                        verify_s["verify_target"] = vex["verify_target"]
+                        verify_s["is_verify_sample"] = True
+                        merged.append(verify_s)
+                else:
+                    # No augmented data: generate simple evidence from gold
+                    if task_type == "ner":
+                        new_s.setdefault("forward_reasoning", _simple_evidence_ner(s))
+                    else:
+                        new_s.setdefault("forward_reasoning", _simple_evidence_re(s))
+                    new_s["verify_examples"] = []
+                    merged.append(new_s)
+
+        # Hard negatives: enter verify loss only (not predict/explain/forward)
+        for neg in hard_negatives_list:
+            task_type = neg.get("task_type", "ner")
+            neg["linearized"] = linearize_sample(neg, pipeline=cfg.pipeline_re)
+            # Create a verify-only sample from the hard negative
+            verify_s = dict(neg)
+            verify_s["task_type"] = f"verify_{task_type}"
+            # Build verify_input from the wrong annotation
+            if task_type == "ner" and neg.get("entities"):
+                wrong_ents = neg.get("entities", [])
+                cand_str = " ".join(f"[E] {e['text']} [T] {e['label']}" for e in wrong_ents[:1])
+                verify_s["verify_input"] = f"text: {neg['text']}\n[CANDIDATE] {cand_str}"
+                verify_s["verify_target"] = "[SUPPORTED] No [EVIDENCE] this annotation is incorrect [ERROR_TYPE] wrong_answer"
+            elif task_type == "re" and neg.get("relations"):
+                wrong_rels = neg.get("relations", [])
+                r = wrong_rels[0]
+                cand_str = f"[H] {r['head']} [T] {r.get('head_type','')} [R] {r.get('label','')} [O] {r['tail']} [T] {r.get('tail_type','')}"
+                verify_s["verify_input"] = f"text: {neg['text']}\n[CANDIDATE] {cand_str}"
+                verify_s["verify_target"] = "[SUPPORTED] No [EVIDENCE] this relation is incorrect [ERROR_TYPE] wrong_answer"
             else:
-                # Generate simple structured evidence from gold labels
-                task_type = "ner" if not s.get("relations") else "re"
-                s.setdefault("forward_reasoning", _simple_evidence_re(s) if task_type == "re" else _simple_evidence_ner(s))
-                s.setdefault("verification_reasoning", "")
-                s.setdefault("verification_pred", linearize_sample(s, pipeline=cfg.pipeline_re))
-                merged.append(s)
+                continue
+            verify_s["is_hard_negative"] = True
+            verify_s["is_verify_sample"] = True
+            merged.append(verify_s)
 
         dataset["train"] = Dataset.from_list(merged)
-        logger.info(f"Final train set: {len(merged)} ({replaced} augmented + {len(merged) - replaced} original)")
+        n_predict = sum(1 for s in merged if not s.get("is_verify_sample"))
+        n_verify = sum(1 for s in merged if s.get("is_verify_sample"))
+        logger.info(f"Final train set: {len(merged)} ({n_predict} predict + {n_verify} verify, {replaced} augmented)")
 
     # Tokenize
     logger.info("Tokenizing datasets")

@@ -1,10 +1,10 @@
 """Module C: Schema-aware Knowledge Purification for Multi-teacher Distillation.
 
-Four-layer purification pipeline:
-1. Text Locatability: entity must be a continuous span in original text
-2. Schema Validity: relation must satisfy type constraints
-3. Multi-teacher Agreement: consensus among teachers
-4. Gold Consistency: cannot override gold labels
+Four-layer purification pipeline with hard/soft scoring:
+1. Text Locatability (hard): entity must be a continuous span in original text
+2. Schema Validity (hard): relation must satisfy allowed_patterns
+3. Multi-teacher Agreement (soft): consensus among teachers
+4. Gold Consistency (hard): cannot override gold labels
 
 Inspired by Knowledge Purification (Jin et al., ICLR 2026).
 """
@@ -16,15 +16,11 @@ from collections import Counter
 
 logger = logging.getLogger(__name__)
 
-# 默认 schema（当前数据集），可通过参数覆盖
-DEFAULT_RELATION_CONSTRAINTS = {
-    "CON": {"head": ["VAR", "GENE"], "tail": ["CROP", "GENE", "CHR"]},
-    "USE": {"head": ["VAR", "CROP"], "tail": ["BM"]},
-    "HAS": {"head": ["VAR", "CROP"], "tail": ["TRT", "ABS"]},
-    "AFF": {"head": ["ABS", "GENE", "QTL", "MRK", "BIS"], "tail": ["TRT"]},
-    "OCI": {"head": ["TRT", "ABS"], "tail": ["GST"]},
-    "LOI": {"head": ["MRK", "QTL", "GENE"], "tail": ["CHR", "QTL"]},
-}
+# Import from centralized schema module
+from schema import (
+    DEFAULT_RELATION_CONSTRAINTS, DEFAULT_ENTITY_TYPES, DEFAULT_RELATION_TYPES,
+    is_schema_valid, is_locatable, schema_score, get_legacy_constraints,
+)
 
 
 def _normalize_text(text: str) -> str:
@@ -36,8 +32,8 @@ def _normalize_text(text: str) -> str:
 # ============================================================
 
 def check_text_locatability(entity_text: str, original_text: str) -> bool:
-    """Check if entity is a continuous span in the original text."""
-    return _normalize_text(entity_text) in _normalize_text(original_text)
+    """Check if entity is a continuous span in the original text. Delegates to schema.is_locatable."""
+    return is_locatable(entity_text, original_text)
 
 
 def check_evidence_locatability(evidence: str, original_text: str) -> bool:
@@ -78,14 +74,13 @@ def purify_locatability(
 
 def check_schema_validity(head_type: str, relation: str, tail_type: str,
                           relation_constraints: dict = None) -> bool:
-    """Check if a relation triple satisfies schema constraints."""
-    constraints = relation_constraints or DEFAULT_RELATION_CONSTRAINTS
-    if relation not in constraints:
-        return False
-    rc = constraints[relation]
-    valid_heads = rc.get("head", []) if isinstance(rc, dict) else rc[0]
-    valid_tails = rc.get("tail", []) if isinstance(rc, dict) else rc[1]
-    return head_type in valid_heads and tail_type in valid_tails
+    """Check if a relation triple satisfies schema constraints (multi-pattern)."""
+    if relation_constraints is not None:
+        # Build schema dict for is_schema_valid
+        schema = {"relation_constraints": relation_constraints}
+    else:
+        schema = None
+    return is_schema_valid(head_type, relation, tail_type, schema)
 
 
 def purify_schema(
@@ -474,3 +469,323 @@ class SimpleTeacherRouter:
         name = self.teacher_names[teacher_idx]
         self.teacher_scores[name] += reward
         self.teacher_counts[name] += 1
+
+
+# ============================================================
+# Multi-teacher IE Purification (Knowledge Purification → IE)
+# ============================================================
+
+def _build_purified_evidence_ner(
+    agreed_entities: List[Dict],
+    teacher_names: List[str],
+) -> str:
+    """Build purified NER evidence from agreed teacher outputs."""
+    parts = []
+    for e in agreed_entities:
+        teachers = e.get("_teachers", teacher_names)
+        teacher_str = ",".join(teachers) if isinstance(teachers, list) else str(teachers)
+        parts.append(
+            f"[ENTITY] {e['text']}\n"
+            f"[TYPE] {e['label']}\n"
+            f"[EVIDENCE_SPAN] {e['text']}\n"
+            f"[TEACHER_AGREEMENT] {teacher_str}\n"
+            f"[SCHEMA_NOTE] {e['label']} type entity"
+        )
+    return "\n\n".join(parts)
+
+
+def _build_purified_evidence_re(
+    agreed_relations: List[Dict],
+    teacher_names: List[str],
+) -> str:
+    """Build purified RE evidence from agreed teacher outputs."""
+    parts = []
+    for r in agreed_relations:
+        teachers = r.get("_teachers", teacher_names)
+        teacher_str = ",".join(teachers) if isinstance(teachers, list) else str(teachers)
+        parts.append(
+            f"[HEAD] {r['head']} ([TYPE] {r.get('head_type', '')})\n"
+            f"[RELATION] {r.get('label', '')}\n"
+            f"[TAIL] {r['tail']} ([TYPE] {r.get('tail_type', '')})\n"
+            f"[EVIDENCE_SENTENCE] {r['head']} ... {r['tail']}\n"
+            f"[TRIGGER] {r.get('label', '')}\n"
+            f"[SCHEMA] {r.get('head_type', '')}-{r.get('label', '')}-{r.get('tail_type', '')}\n"
+            f"[TEACHER_AGREEMENT] {teacher_str}"
+        )
+    return "\n\n".join(parts)
+
+
+def _find_teacher_conflicts(
+    teacher_parsed: List[List[Dict]],
+    task_type: str,
+    teacher_names: List[str],
+) -> List[Dict]:
+    """Find disagreements among teachers for contrastive learning.
+
+    Returns list of conflict items with positive/negative pairs.
+    """
+    conflicts = []
+
+    if task_type == "ner":
+        # Collect all entity mentions across teachers
+        span_teacher_labels = {}  # normalized_text -> {teacher_name: label}
+        for teacher_name, entities in zip(teacher_names, teacher_parsed):
+            for e in entities:
+                key = _normalize_text(e["text"])
+                if key not in span_teacher_labels:
+                    span_teacher_labels[key] = {}
+                span_teacher_labels[key][teacher_name] = e["label"]
+
+        # Find spans with conflicting labels
+        for span, labels_by_teacher in span_teacher_labels.items():
+            unique_labels = set(labels_by_teacher.values())
+            if len(unique_labels) > 1:
+                # Pick majority as positive, minority as negative
+                label_counts = Counter(labels_by_teacher.values())
+                pos_label = label_counts.most_common(1)[0][0]
+                neg_label = label_counts.most_common()[-1][0]
+                pos_teachers = [t for t, l in labels_by_teacher.items() if l == pos_label]
+                conflicts.append({
+                    "span": span,
+                    "positive": {"text": span, "label": pos_label},
+                    "negative": {"text": span, "label": neg_label},
+                    "source": "teacher_conflict",
+                    "teacher_labels": labels_by_teacher,
+                    "pos_teachers": pos_teachers,
+                })
+    else:
+        # RE conflicts: same entity pair, different relations
+        pair_teacher_rels = {}  # (head, tail) -> {teacher_name: relation}
+        for teacher_name, relations in zip(teacher_names, teacher_parsed):
+            for r in relations:
+                key = (_normalize_text(r["head"]), _normalize_text(r["tail"]))
+                if key not in pair_teacher_rels:
+                    pair_teacher_rels[key] = {}
+                pair_teacher_rels[key][teacher_name] = r
+
+        for pair, rels_by_teacher in pair_teacher_rels.items():
+            unique_rels = set(r.get("label", "") for r in rels_by_teacher.values())
+            if len(unique_rels) > 1:
+                rel_counts = Counter(r.get("label", "") for r in rels_by_teacher.values())
+                pos_rel = rel_counts.most_common(1)[0][0]
+                neg_rel = rel_counts.most_common()[-1][0]
+
+                pos_example = None
+                neg_example = None
+                for teacher_name, r in rels_by_teacher.items():
+                    if r.get("label") == pos_rel and pos_example is None:
+                        pos_example = r
+                    elif r.get("label") == neg_rel and neg_example is None:
+                        neg_example = r
+
+                if pos_example and neg_example:
+                    conflicts.append({
+                        "pair": pair,
+                        "positive": pos_example,
+                        "negative": neg_example,
+                        "source": "teacher_conflict",
+                        "teacher_labels": {t: r.get("label", "") for t, r in rels_by_teacher.items()},
+                    })
+
+    return conflicts
+
+
+def purify_teacher_outputs(
+    teacher_outputs: List[Dict],
+    gold_entities: List[Dict],
+    gold_relations: List[Dict],
+    text: str,
+    task_type: str,
+    relation_constraints: dict = None,
+    schema: dict = None,
+) -> Dict:
+    """Multi-teacher IE purification with hard/soft scoring.
+
+    4-layer purification:
+    1. Text Locatability (hard): entity must be continuous span in text
+    2. Schema Validity (hard): relation type must be valid, patterns scored softly
+    3. Teacher Agreement (soft): consensus among teachers, scored by agreement count
+    4. Gold Consistency (hard): gold labels always preserved
+
+    Schema-invalid items are classified as hard negatives for Module D
+    (schema-invalid negative), not silently discarded.
+
+    Args:
+        teacher_outputs: list of dicts with teacher, evidence, verification, parsed_*
+        gold_entities: gold entity annotations
+        gold_relations: gold relation annotations
+        text: original input text
+        task_type: "ner" or "re"
+        relation_constraints: legacy format constraints (optional)
+        schema: full schema dict with multi-pattern constraints (preferred)
+    """
+    # Build schema dict if not provided
+    if schema is None:
+        schema = {"relation_constraints": relation_constraints or DEFAULT_RELATION_CONSTRAINTS}
+
+    teacher_names = [t.get("teacher", f"teacher_{i}") for i, t in enumerate(teacher_outputs)]
+    all_parsed_entities = [t.get("parsed_entities", []) for t in teacher_outputs]
+    all_parsed_relations = [t.get("parsed_relations", []) for t in teacher_outputs]
+
+    # Layer 1: Text Locatability (hard constraint)
+    locatable_entities = []
+    locatable_relations = []
+    loc_removed = 0
+
+    for teacher_ents in all_parsed_entities:
+        for e in teacher_ents:
+            if check_text_locatability(e["text"], text):
+                locatable_entities.append(e)
+            else:
+                loc_removed += 1
+
+    for teacher_rels in all_parsed_relations:
+        for r in teacher_rels:
+            if check_text_locatability(r["head"], text) and check_text_locatability(r["tail"], text):
+                locatable_relations.append(r)
+            else:
+                loc_removed += 1
+
+    # Layer 2: Schema Validity — scored, not hard filtered
+    # Schema-invalid items become hard negatives for Module D
+    schema_valid_relations = []
+    schema_invalid_negatives = []
+    schema_removed = 0
+
+    for r in locatable_relations:
+        ht, rel, tt = r.get("head_type", ""), r.get("label", ""), r.get("tail_type", "")
+        if check_schema_validity(ht, rel, tt, relation_constraints):
+            r["_schema_score"] = schema_score(ht, rel, tt, text, schema)
+            schema_valid_relations.append(r)
+        else:
+            # Schema-invalid: classify as hard negative for Module D
+            schema_removed += 1
+            schema_invalid_negatives.append({
+                "head": r.get("head", ""), "head_type": ht,
+                "label": rel,
+                "tail": r.get("tail", ""), "tail_type": tt,
+                "negative_type": "schema_invalid",
+                "source": "purification",
+            })
+
+    # Layer 3: Teacher Agreement (soft scoring)
+    if task_type == "ner":
+        grouped_ents = []
+        for teacher_ents in all_parsed_entities:
+            locatable = [e for e in teacher_ents if check_text_locatability(e["text"], text)]
+            grouped_ents.append(locatable)
+        agreed_entities = compute_entity_agreement(grouped_ents)
+        agreed_relations = []
+    else:
+        grouped_rels = []
+        for teacher_rels in all_parsed_relations:
+            locatable = [
+                r for r in teacher_rels
+                if check_text_locatability(r["head"], text)
+                and check_text_locatability(r["tail"], text)
+                and check_schema_validity(r.get("head_type", ""), r.get("label", ""), r.get("tail_type", ""), relation_constraints)
+            ]
+            grouped_rels.append(locatable)
+        agreed_relations = compute_relation_agreement(grouped_rels)
+        agreed_entities = []
+
+    # Track teacher agreement and compute composite score
+    for e in agreed_entities:
+        matching_teachers = []
+        for i, teacher_ents in enumerate(all_parsed_entities):
+            for te in teacher_ents:
+                if _normalize_text(te["text"]) == _normalize_text(e["text"]) and te.get("label") == e.get("label"):
+                    matching_teachers.append(teacher_names[i])
+                    break
+        e["_teachers"] = matching_teachers
+        # Composite score: agreement ratio + entity type specificity
+        agreement_ratio = len(matching_teachers) / max(len(teacher_outputs), 1)
+        e["_score"] = 0.5 + 0.5 * agreement_ratio  # [0.5, 1.0]
+
+    for r in agreed_relations:
+        matching_teachers = []
+        for i, teacher_rels in enumerate(all_parsed_relations):
+            for tr in teacher_rels:
+                if (_normalize_text(tr["head"]) == _normalize_text(r["head"])
+                        and _normalize_text(tr["tail"]) == _normalize_text(r["tail"])
+                        and tr.get("label") == r.get("label")):
+                    matching_teachers.append(teacher_names[i])
+                    break
+        r["_teachers"] = matching_teachers
+        # Composite score: schema_score * agreement_ratio
+        agreement_ratio = len(matching_teachers) / max(len(teacher_outputs), 1)
+        s_score = r.get("_schema_score", 0.5)
+        r["_score"] = s_score * (0.5 + 0.5 * agreement_ratio)
+
+    # Layer 4: Gold Consistency — gold labels always preserved
+    final_entities = list(gold_entities) if gold_entities else agreed_entities
+    final_relations = list(gold_relations) if gold_relations else agreed_relations
+
+    if not gold_entities:
+        final_entities = agreed_entities
+    if not gold_relations:
+        final_relations = agreed_relations
+
+    # Build purified evidence
+    if task_type == "ner":
+        purified_evidence = _build_purified_evidence_ner(final_entities, teacher_names)
+    else:
+        purified_evidence = _build_purified_evidence_re(final_relations, teacher_names)
+
+    # Find teacher conflicts for contrastive learning (Module D)
+    contrastive_candidates = _find_teacher_conflicts(
+        all_parsed_entities if task_type == "ner" else all_parsed_relations,
+        task_type,
+        teacher_names,
+    )
+
+    # Add schema-invalid negatives to contrastive candidates
+    for neg in schema_invalid_negatives:
+        contrastive_candidates.append({
+            "positive": None,  # no positive pair, just a hard negative
+            "negative": neg,
+            "source": "schema_invalid",
+        })
+
+    # Build verification examples from teacher outputs
+    verification_examples = []
+    for t_out in teacher_outputs:
+        verification = t_out.get("verification", "")
+        supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification, re.IGNORECASE)
+        evidence_spans = re.findall(r'\[EVIDENCE\]\s*(.*?)(?=\[|$)', verification, re.IGNORECASE)
+        error_types = re.findall(r'\[ERROR_TYPE\]\s*(\w+)', verification, re.IGNORECASE)
+
+        for i, tag in enumerate(supported_tags):
+            is_supported = tag.strip().lower() == "yes"
+            evidence = evidence_spans[i].strip() if i < len(evidence_spans) else ""
+            error_type = error_types[i].strip() if i < len(error_types) else ("none" if is_supported else "unknown")
+            verification_examples.append({
+                "teacher": t_out.get("teacher", ""),
+                "is_supported": is_supported,
+                "evidence": evidence,
+                "error_type": error_type,
+            })
+
+    # Purification report
+    report = {
+        "num_teachers": len(teacher_outputs),
+        "teacher_names": teacher_names,
+        "locatable_removed": loc_removed,
+        "schema_invalid_removed": schema_removed,
+        "agreed_entities": len(agreed_entities),
+        "agreed_relations": len(agreed_relations),
+        "gold_entities": len(gold_entities) if gold_entities else 0,
+        "gold_relations": len(gold_relations) if gold_relations else 0,
+        "conflicts_found": len(contrastive_candidates),
+        "task_type": task_type,
+    }
+
+    return {
+        "purified_evidence": purified_evidence,
+        "purified_entities": final_entities,
+        "purified_relations": final_relations,
+        "verification_examples": verification_examples,
+        "contrastive_candidates": contrastive_candidates,
+        "schema_invalid_negatives": schema_invalid_negatives,
+        "report": report,
+    }

@@ -7,7 +7,7 @@ from typing import List, Dict
 import torch
 from transformers import AutoConfig, AutoModelForSeq2SeqLM, AutoModelForCausalLM, AutoTokenizer
 
-from data_loader import load_jsonl, linearize_sample
+from data_loader import load_jsonl, linearize_sample, linearize_entities, linearize_relations, expand_ie_tasks
 from metrics import parse_model_output, compute_metrics_ner, compute_metrics_re, compute_metrics_mixed
 
 logger = logging.getLogger(__name__)
@@ -54,12 +54,11 @@ def evaluate_model(
             pass
 
     logger.info(f"Loading test data from {dataset_path}")
-    data = load_jsonl(dataset_path)
+    raw_data = load_jsonl(dataset_path)
 
-    # Infer task_type from data structure (same logic as load_dataset)
-    for sample in data:
-        if "task_type" not in sample:
-            sample["task_type"] = "ner" if not sample.get("relations") else "re"
+    # Expand samples: each sample with entities → NER, with relations → RE
+    data = expand_ie_tasks(raw_data, pipeline_re=pipeline_re)
+    logger.info(f"Expanded {len(raw_data)} raw samples → {len(data)} evaluation instances")
 
     all_preds = []
     all_labels = []
@@ -119,18 +118,20 @@ def evaluate_model(
 
         decoded_preds = tokenizer.batch_decode(outputs, skip_special_tokens=True)
 
-        # For pipeline RE, labels should only contain relations
-        if pipeline_re:
-            decoded_labels = []
-            for sample in batch:
-                if sample["task_type"] == "re":
-                    # Only relations for RE task
+        # Generate task-specific labels
+        decoded_labels = []
+        for sample in batch:
+            t = sample["task_type"]
+            if t == "ner":
+                decoded_labels.append(linearize_entities(sample.get("entities", [])))
+            elif t == "re":
+                if pipeline_re and sample.get("entities"):
                     rel_str = " ".join([f"[H] {r['head']} [T] {r['head_type']} [R] {r['label']} [O] {r['tail']} [T] {r['tail_type']}" for r in sample.get("relations", [])])
                     decoded_labels.append(rel_str)
                 else:
-                    decoded_labels.append(linearize_sample(sample))
-        else:
-            decoded_labels = [linearize_sample(s) for s in batch]
+                    decoded_labels.append(linearize_relations(sample.get("relations", [])))
+            else:
+                decoded_labels.append(linearize_sample(sample))
 
         all_preds.extend(decoded_preds)
         all_labels.extend(decoded_labels)
