@@ -23,12 +23,13 @@ def setup_logging(log_dir: str = None, level=logging.INFO):
     logging.basicConfig(level=level, format=fmt, handlers=handlers)
 
 
-def entity_to_tuple(e: Dict) -> Tuple[str, str]:
-    return (e["text"].strip().lower(), e["label"].strip().upper())
+def entity_to_tuple(e: Dict, sample_id: int = 0) -> Tuple:
+    return (sample_id, e["text"].strip().lower(), e["label"].strip().upper())
 
 
-def relation_to_tuple(r: Dict) -> Tuple:
+def relation_to_tuple(r: Dict, sample_id: int = 0) -> Tuple:
     return (
+        sample_id,
         r["head"].strip().lower(),
         r["head_type"].strip().upper(),
         r["label"].strip().upper(),
@@ -37,13 +38,24 @@ def relation_to_tuple(r: Dict) -> Tuple:
     )
 
 
-def compute_span_f1(preds: List[Dict], golds: List[Dict], task_type: str = "ner") -> Dict[str, float]:
+def compute_span_f1(preds: List[Dict], golds: List[Dict], task_type: str = "ner",
+                    sample_ids: List[int] = None) -> Dict[str, float]:
+    """Compute micro-F1 with per-sample identity to avoid merging duplicates.
+
+    Args:
+        sample_ids: Optional list of sample indices. If provided, each entity/relation
+                    is tagged with its sample_id so the same span in different samples
+                    is counted separately.
+    """
+    if sample_ids is None:
+        sample_ids = list(range(len(preds)))
+
     if task_type == "ner":
-        pred_set = {entity_to_tuple(e) for e in preds}
-        gold_set = {entity_to_tuple(e) for e in golds}
+        pred_set = {entity_to_tuple(e, sid) for e, sid in zip(preds, sample_ids)}
+        gold_set = {entity_to_tuple(e, sid) for e, sid in zip(golds, sample_ids)}
     else:
-        pred_set = {relation_to_tuple(r) for r in preds}
-        gold_set = {relation_to_tuple(r) for r in golds}
+        pred_set = {relation_to_tuple(r, sid) for r, sid in zip(preds, sample_ids)}
+        gold_set = {relation_to_tuple(r, sid) for r, sid in zip(golds, sample_ids)}
 
     tp = len(pred_set & gold_set)
     fp = len(pred_set - gold_set)

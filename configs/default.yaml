@@ -34,9 +34,9 @@ lora:
   target_modules: q,v
 
 deepseek:
-  api_key: "sk-lCW6tJ00kxwKrLpJ3zDuZthgDq4PyZfbwnE7Quf1yu82sINH"
-  base_url: https://yunwu.ai/v1
-  model: deepseek-v3.2
+  api_key: ""  # Set via DEEPSEEK_API_KEY environment variable
+  base_url: https://api.deepseek.com
+  model: deepseek-chat
   temperature: 0.8
   max_tokens: 1024
 
@@ -86,7 +86,7 @@ schema:
       head: [VAR, CROP]
       tail: [TRT, ABS]
     AFF:
-      head: [ABS, GENE, QTL, BIS]
+      head: [ABS, GENE, QTL, MRK, BIS]
       tail: [TRT]
     OCI:
       head: [TRT, ABS]

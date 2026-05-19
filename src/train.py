@@ -102,7 +102,7 @@ def tokenize_revthink(examples, tokenizer, max_input_len, max_output_len):
     model_inputs["labels"] = fr_labels["input_ids"]
 
     # Backward text task: extraction -> text
-    backward_texts = _fill_none(examples.get("backward_text"), [""] * len(inputs))
+    backward_texts = _fill_none(examples.get("verification_reasoning", examples.get("backward_text")), [""] * len(inputs))
     bq_inputs = [f"backward_text_{t}: {lin}" if bt else "" for lin, bt, t in zip(linearized, backward_texts, task_types)]
     bq_enc = tokenizer(bq_inputs, max_length=max_input_len, truncation=True, padding=False)
     model_inputs["bq_input_ids"] = bq_enc["input_ids"]
@@ -111,7 +111,7 @@ def tokenize_revthink(examples, tokenizer, max_input_len, max_output_len):
     model_inputs["bq_labels"] = bq_labels["input_ids"]
 
     # Backward reasoning task: backward_text -> extraction
-    backward_preds = _fill_none(examples.get("backward_pred"), [""] * len(inputs))
+    backward_preds = _fill_none(examples.get("verification_pred", examples.get("backward_pred")), [""] * len(inputs))
     br_inputs = [f"backward_{t}: {bt}" if bt else "" for bt, t in zip(backward_texts, task_types)]
     br_enc = tokenizer(br_inputs, max_length=max_input_len, truncation=True, padding=False)
     model_inputs["br_input_ids"] = br_enc["input_ids"]
@@ -180,8 +180,8 @@ def tokenize_combined(examples, tokenizer, max_input_len, max_output_len, pipeli
     model_inputs["fr_labels"] = fr_labels["input_ids"]
 
     # Backward reasoning task
-    backward_texts = _fill_none(examples.get("backward_text"), [""] * len(inputs))
-    backward_preds = _fill_none(examples.get("backward_pred"), [""] * len(inputs))
+    backward_texts = _fill_none(examples.get("verification_reasoning", examples.get("backward_text")), [""] * len(inputs))
+    backward_preds = _fill_none(examples.get("verification_pred", examples.get("backward_pred")), [""] * len(inputs))
     br_inputs = [f"backward_{t}: {bt}" if bt else "" for bt, t in zip(backward_texts, task_types)]
     br_enc = tokenizer(br_inputs, max_length=max_input_len, truncation=True, padding=False)
     model_inputs["br_input_ids"] = br_enc["input_ids"]
@@ -314,29 +314,41 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
     model_inputs["fr_attention_mask"] = fr_enc["attention_mask"]
     model_inputs["fr_labels"] = fr_enc["labels"]
 
-    # Backward reasoning task
-    backward_texts = _fill_none(examples.get("backward_text"), [""] * len(inputs))
-    backward_preds = _fill_none(examples.get("backward_pred"), [""] * len(inputs))
-    br_texts = [f"backward_{t}: {bt}" if bt else "" for bt, t in zip(backward_texts, task_types)]
+    # Verification task — skip samples with empty verification_reasoning
+    backward_texts = _fill_none(examples.get("verification_reasoning", examples.get("backward_text")), [""] * len(inputs))
+    backward_preds = _fill_none(examples.get("verification_pred", examples.get("backward_pred")), [""] * len(inputs))
+    has_backward = [bool(bt and bt.strip()) for bt in backward_texts]
+    br_texts = [f"backward_{t}: {bt}" if hb else "" for bt, t, hb in zip(backward_texts, task_types, has_backward)]
     br_texts = _apply_chat_template(tokenizer, br_texts, has_chat_template)
     br_enc = _causal_tokenize_pair(tokenizer, br_texts, backward_preds, max_input_len, max_output_len)
+    # Mask labels for samples without backward text so they don't contribute to loss
+    for i in range(len(br_enc["labels"])):
+        if not has_backward[i]:
+            br_enc["labels"][i] = [-100] * len(br_enc["labels"][i])
     model_inputs["br_input_ids"] = br_enc["input_ids"]
     model_inputs["br_attention_mask"] = br_enc["attention_mask"]
     model_inputs["br_labels"] = br_enc["labels"]
 
-    # Contrastive learning: positive samples (forward_reasoning -> linearized)
+    # Contrastive learning: RE-only, positive samples (forward_reasoning -> linearized)
     forward_reasonings = _fill_none(examples.get("forward_reasoning"), [""] * len(inputs))
-    has_contrastive = any(fr for fr in forward_reasonings)
+    # Only include RE samples in contrastive learning (Module D: RE-focused)
+    re_mask = [t == "re" and bool(fr and fr.strip()) for t, fr in zip(task_types, forward_reasonings)]
+    has_contrastive = any(re_mask)
     if has_contrastive:
-        cl_pos_texts = [f"contrastive: {inp}" for inp in inputs]
+        # Create contrastive pairs only for RE samples; NER samples get dummy (empty) entries
+        cl_pos_texts = [f"contrastive: {inp}" if mask else "" for inp, mask in zip(inputs, re_mask)]
         cl_pos_texts = _apply_chat_template(tokenizer, cl_pos_texts, has_chat_template)
         cl_pos_enc = _causal_tokenize_pair(tokenizer, cl_pos_texts, forward_reasonings, max_input_len, max_output_len)
+        # Mask labels for non-RE samples so they don't contribute to contrastive loss
+        for i in range(len(cl_pos_enc["labels"])):
+            if not re_mask[i]:
+                cl_pos_enc["labels"][i] = [-100] * len(cl_pos_enc["labels"][i])
         model_inputs["cl_pos_input_ids"] = cl_pos_enc["input_ids"]
         model_inputs["cl_pos_attention_mask"] = cl_pos_enc["attention_mask"]
         model_inputs["cl_pos_labels"] = cl_pos_enc["labels"]
 
         # Negative samples will be generated dynamically during training (self-adversarial)
-        # Store original inputs for negative generation
+        # Store original inputs for negative generation (only RE samples)
         model_inputs["cl_neg_input_ids"] = pred_enc["input_ids"]
         model_inputs["cl_neg_attention_mask"] = pred_enc["attention_mask"]
         model_inputs["cl_neg_labels"] = pred_enc["labels"]
@@ -380,6 +392,9 @@ def main():
     # Ensure pad_token exists for CausalLM
     if is_causal and tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+    # Left padding is critical for causal LM batch generation
+    if is_causal:
+        tokenizer.padding_side = "left"
 
     if is_causal:
         model = AutoModelForCausalLM.from_pretrained(cfg.model_name, config=config)
@@ -504,17 +519,29 @@ def main():
             if s["text"] in aug_by_text:
                 # Keep original annotations, only merge auxiliary signals from augmented
                 aug = aug_by_text[s["text"]]
-                s["forward_reasoning"] = aug.get("forward_reasoning", "")
-                s["backward_text"] = aug.get("backward_text", "")
-                s["backward_pred"] = aug.get("backward_pred", "")
+                fwd = aug.get("forward_reasoning", "")
+                # If Module C purification produced results, append them to evidence
+                purified_ents = aug.get("purified_entities", [])
+                purified_rels = aug.get("purified_relations", [])
+                if purified_ents or purified_rels:
+                    purified_parts = []
+                    for e in purified_ents:
+                        purified_parts.append(f"[PURIFIED_ENTITY] {e['text']} [TYPE] {e['label']}")
+                    for r in purified_rels:
+                        purified_parts.append(f"[PURIFIED_RELATION] {r['head']} --{r.get('label','')}--> {r['tail']}")
+                    fwd = fwd + "\n\n[PURIFIED_OUTPUT]\n" + "\n".join(purified_parts)
+                s["forward_reasoning"] = fwd
+                # Support both new (verification_*) and old (backward_*) field names
+                s["verification_reasoning"] = aug.get("verification_reasoning", aug.get("backward_text", ""))
+                s["verification_pred"] = aug.get("verification_pred", aug.get("backward_pred", ""))
                 merged.append(s)
                 replaced += 1
             else:
                 # Generate simple structured evidence from gold labels
                 task_type = "ner" if not s.get("relations") else "re"
                 s.setdefault("forward_reasoning", _simple_evidence_re(s) if task_type == "re" else _simple_evidence_ner(s))
-                s.setdefault("backward_text", "")
-                s.setdefault("backward_pred", linearize_sample(s, pipeline=cfg.pipeline_re))
+                s.setdefault("verification_reasoning", "")
+                s.setdefault("verification_pred", linearize_sample(s, pipeline=cfg.pipeline_re))
                 merged.append(s)
 
         dataset["train"] = Dataset.from_list(merged)
@@ -548,9 +575,9 @@ def main():
             desc="Tokenizing",
         )
 
-    # Remove original columns that are no longer needed
+    # Remove original columns that are no longer needed, but preserve task_type
     for split in tokenized:
-        cols_to_drop = [c for c in original_cols if c in tokenized[split].column_names]
+        cols_to_drop = [c for c in original_cols if c in tokenized[split].column_names and c != "task_type"]
         if cols_to_drop:
             tokenized[split] = tokenized[split].remove_columns(cols_to_drop)
 
@@ -587,7 +614,7 @@ def main():
             save_steps=cfg.save_steps,
             save_total_limit=cfg.save_total_limit,
             load_best_model_at_end=cfg.eval_strategy != "no",
-            metric_for_best_model="eval_ner_f1",
+            metric_for_best_model="eval_avg_f1",
             greater_is_better=True,
             logging_dir=os.path.join(cfg.output_dir, "logs"),
             logging_steps=cfg.logging_steps,
@@ -618,7 +645,7 @@ def main():
             save_steps=cfg.save_steps,
             save_total_limit=cfg.save_total_limit,
             load_best_model_at_end=cfg.eval_strategy != "no",
-            metric_for_best_model="eval_ner_f1",
+            metric_for_best_model="eval_avg_f1",
             greater_is_better=True,
             predict_with_generate=True,
             generation_max_length=cfg.max_output_length,

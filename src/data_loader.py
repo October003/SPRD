@@ -73,16 +73,44 @@ def parse_relations(text: str) -> List[Dict]:
     return relations
 
 
+def expand_ie_tasks(raw_samples: List[Dict], pipeline_re: bool = False) -> List[Dict]:
+    """Expand samples into NER + RE training examples.
+
+    All samples with entities get a NER example.
+    Samples with relations additionally get a RE example.
+    This ensures NER uses all ~1000 samples, not just the ~327 without relations.
+    """
+    examples = []
+    for s in raw_samples:
+        if s.get("entities"):
+            ner_s = dict(s)
+            ner_s["task_type"] = "ner"
+            ner_s["linearized"] = linearize_entities(s["entities"])
+            examples.append(ner_s)
+
+        if s.get("relations"):
+            re_s = dict(s)
+            re_s["task_type"] = "re"
+            if pipeline_re:
+                re_s["linearized"] = linearize_relations(s["relations"])
+            else:
+                parts = []
+                if s.get("entities"):
+                    parts.append(linearize_entities(s["entities"]))
+                parts.append(linearize_relations(s["relations"]))
+                re_s["linearized"] = " ".join(parts)
+            examples.append(re_s)
+    return examples
+
+
 def load_dataset(dataset_dir: str, pipeline_re: bool = False) -> DatasetDict:
     splits = {}
     for split in ["train", "val", "test"]:
         path = os.path.join(dataset_dir, f"{split}.json")
         if os.path.exists(path):
             raw = load_jsonl(path)
-            for sample in raw:
-                sample["linearized"] = linearize_sample(sample, pipeline=pipeline_re)
-                sample["task_type"] = "ner" if not sample.get("relations") else "re"
-            splits[split] = Dataset.from_list(raw)
+            expanded = expand_ie_tasks(raw, pipeline_re=pipeline_re)
+            splits[split] = Dataset.from_list(expanded)
     return DatasetDict(splits)
 
 

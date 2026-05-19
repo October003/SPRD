@@ -15,18 +15,18 @@ Gold entities:
 {linearized}
 
 ALLOWED entity types:
-CROP - crop species or cultivars
-VAR - crop varieties
-TRT - treatments, traits, or experimental conditions
-GST - genotypes or genetic stocks
-GENE - genes or gene symbols
-QTL - quantitative trait loci
-MRK - molecular markers (SNPs, SSRs, etc.)
-CHR - chromosomes
-BM - biological methods or assays
-CROSS - crosses or hybridizations
-ABS - abstract concepts (yields, resistance, etc.)
-BIS - biological processes or pathways
+CROP - crop species (e.g., 谷子, maize)
+VAR - crop varieties/cultivars (e.g., 晋谷21号)
+TRT - traits or experimental conditions (e.g., 株高, 千粒重)
+GST - growth stage / phenological period (e.g., 出苗期, 拔节期)
+GENE - genes or gene symbols (e.g., Waxy, Rht-B1)
+QTL - quantitative trait loci (e.g., qPH3.1)
+MRK - molecular markers (e.g., SSR-Xgwm20)
+CHR - chromosomes (e.g., Chr1, Chr2)
+BM - breeding methods (e.g., 杂交育种, 回交)
+CROSS - parent lines or cross combinations (e.g., A×B)
+ABS - abiotic stress (e.g., 干旱胁迫, 盐胁迫)
+BIS - biotic stress (e.g., 螟虫, 蚜虫)
 
 For EACH gold entity, generate structured evidence in EXACTLY this format:
 
@@ -53,7 +53,7 @@ ALLOWED relation types and schema constraints:
 CON (contains): VAR→CROP, GENE→GENE, QTL→CHR
 USE (uses): VAR→BM, CROP→BM
 HAS (has): VAR→TRT, VAR→ABS, CROP→TRT
-AFF (affects): ABS→TRT, GENE→TRT, QTL→TRT, BIS→TRT
+AFF (affects): ABS→TRT, GENE→TRT, QTL→TRT, MRK→TRT, BIS→TRT
 OCI (occurs in): TRT→GST, ABS→GST
 LOI (located in): MRK→CHR, QTL→CHR, GENE→CHR, MRK→QTL, GENE→QTL
 
@@ -105,7 +105,7 @@ ALLOWED relation types and schema constraints:
 CON: VAR→CROP, GENE→GENE, QTL→CHR
 USE: VAR→BM, CROP→BM
 HAS: VAR→TRT, VAR→ABS, CROP→TRT
-AFF: ABS→TRT, GENE→TRT, QTL→TRT, BIS→TRT
+AFF: ABS→TRT, GENE→TRT, QTL→TRT, MRK→TRT, BIS→TRT
 OCI: TRT→GST, ABS→GST
 LOI: MRK→CHR, QTL→CHR, GENE→CHR, MRK→QTL, GENE→QTL
 

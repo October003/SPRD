@@ -21,7 +21,7 @@ DEFAULT_RELATION_CONSTRAINTS = {
     "CON": {"head": ["VAR", "GENE"], "tail": ["CROP", "GENE", "CHR"]},
     "USE": {"head": ["VAR", "CROP"], "tail": ["BM"]},
     "HAS": {"head": ["VAR", "CROP"], "tail": ["TRT", "ABS"]},
-    "AFF": {"head": ["ABS", "GENE", "QTL", "BIS"], "tail": ["TRT"]},
+    "AFF": {"head": ["ABS", "GENE", "QTL", "MRK", "BIS"], "tail": ["TRT"]},
     "OCI": {"head": ["TRT", "ABS"], "tail": ["GST"]},
     "LOI": {"head": ["MRK", "QTL", "GENE"], "tail": ["CHR", "QTL"]},
 }
@@ -179,7 +179,7 @@ def compute_entity_agreement(
                 seen.add(key)
 
     num_teachers = len(teacher_entities)
-    threshold = max(1, num_teachers // 2)  # majority vote
+    threshold = num_teachers // 2 + 1  # strict majority vote
 
     agreed = []
     for key, count in entity_votes.items():
@@ -213,7 +213,7 @@ def compute_relation_agreement(
                 seen.add(key)
 
     num_teachers = len(teacher_relations)
-    threshold = max(1, num_teachers // 2)
+    threshold = num_teachers // 2 + 1
 
     agreed = []
     for key, count in relation_votes.items():

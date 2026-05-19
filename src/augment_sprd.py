@@ -23,8 +23,12 @@ from prompts import (
     VERIFICATION_PROMPTS,
     HARD_NEGATIVE_SCHEMA_PROMPTS,
 )
+from purification import DEFAULT_RELATION_CONSTRAINTS, purify_multi_teacher_output
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_ENTITY_TYPES = {"CROP", "VAR", "TRT", "GST", "GENE", "QTL", "MRK", "CHR", "BM", "CROSS", "ABS", "BIS"}
+DEFAULT_RELATION_TYPES = {"CON", "USE", "HAS", "AFF", "OCI", "LOI"}
 
 def derive_schema_from_data(data: list) -> dict:
     """从训练数据自动推导 schema（实体类型、关系类型、类型约束）。
@@ -142,7 +146,11 @@ def generate_schema_evidence(
     Evidence focuses on: span boundaries, triggers, schema validity.
     """
     text = sample["text"]
-    linearized = sample.get("linearized") or linearize_sample(sample)
+    # Use task-specific linearization to match prompt format
+    if task_type == "ner":
+        linearized = linearize_entities(sample.get("entities", []))
+    else:
+        linearized = linearize_relations(sample.get("relations", []))
 
     prompt = SCHEMA_EVIDENCE_PROMPTS[task_type].format(
         text=text, linearized=linearized,
@@ -159,11 +167,16 @@ def verify_candidates(
     sample: Dict,
     task_type: str,
     candidates: str,
+    candidate_meta: List[Dict] = None,
 ) -> Dict[str, Any]:
     """Discriminative verification: check if candidates are supported by text.
 
     Instead of generating new text (RevThink backward), we verify candidates
     against the original text. Output: supported/not + evidence + error_type.
+
+    Consistency is determined by:
+    - Gold candidates expected = supported (Yes)
+    - Negative candidates expected = unsupported (No)
     """
     text = sample["text"]
 
@@ -172,32 +185,53 @@ def verify_candidates(
     )
     verification = client.generate(prompt)
 
-    # Parse verification result
-    all_supported = "[SUPPORTED] Yes" in verification and "[SUPPORTED] No" not in verification.replace(
-        "[SUPPORTED] Yes", ""
-    )
-    has_unsupported = "[SUPPORTED] No" in verification
+    # Parse per-candidate [SUPPORTED] tags
+    supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification, re.IGNORECASE)
+
+    if candidate_meta and supported_tags:
+        # Check consistency: gold should be Yes, negative should be No
+        correct = 0
+        total = min(len(supported_tags), len(candidate_meta))
+        for i in range(total):
+            expected = candidate_meta[i].get("expected", "yes")
+            actual = supported_tags[i].strip().lower()
+            if expected.lower() == actual:
+                correct += 1
+        is_consistent = total > 0 and correct == total
+    else:
+        # Fallback: no metadata, check all supported
+        has_unsupported = any(t.lower() == "no" for t in supported_tags)
+        is_consistent = not has_unsupported
 
     return {
         "verification_text": verification,
-        "all_supported": all_supported and not has_unsupported,
-        "has_unsupported": has_unsupported,
+        "is_consistent": is_consistent,
     }
 
 
 def generate_candidate_negatives_ner(
     sample: Dict,
     entity_types: set = None,
-) -> str:
-    """Generate candidate NER annotations including some wrong ones for verification."""
+) -> Tuple[str, List[Dict]]:
+    """Generate candidate NER annotations including some wrong ones for verification.
+
+    Returns:
+        (candidate_text, candidate_meta) where meta tracks expected label per candidate.
+    """
     all_types = entity_types or set(DEFAULT_ENTITY_TYPES)
     entities = sample.get("entities", [])
     if not entities:
-        return ""
+        return "", []
 
-    candidates = list(entities)
+    candidates = []
+    meta = []
 
-    # Add 1-2 wrong candidates
+    # Gold candidates: expected = supported
+    for e in entities:
+        candidates.append(e)
+        meta.append({"expected": "yes", "is_negative": False})
+
+    # Add 1-2 wrong candidates: expected = unsupported
     num_wrong = min(2, len(entities))
     for entity in random.sample(entities, num_wrong):
         strategy = random.choice(["wrong_type", "wrong_boundary"])
@@ -211,6 +245,7 @@ def generate_candidate_negatives_ner(
                 "is_negative": True,
                 "negative_type": "wrong_type",
             })
+            meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_type"})
         elif strategy == "wrong_boundary":
             words = sample["text"].split()
             if len(words) > 4:
@@ -223,11 +258,15 @@ def generate_candidate_negatives_ner(
                     "is_negative": True,
                     "negative_type": "wrong_boundary",
                 })
+                meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_boundary"})
 
-    random.shuffle(candidates)
-    return "\n".join(
-        f"[E] {c['text']} [T] {c['label']}" for c in candidates
-    )
+    indices = list(range(len(candidates)))
+    random.shuffle(indices)
+    candidates = [candidates[i] for i in indices]
+    meta = [meta[i] for i in indices]
+
+    text = "\n".join(f"[E] {c['text']} [T] {c['label']}" for c in candidates)
+    return text, meta
 
 
 def generate_candidate_negatives_re(
@@ -235,17 +274,27 @@ def generate_candidate_negatives_re(
     entity_types: set = None,
     relation_types: set = None,
     relation_constraints: dict = None,
-) -> str:
-    """Generate candidate RE triples including some wrong ones for verification."""
+) -> Tuple[str, List[Dict]]:
+    """Generate candidate RE triples including some wrong ones for verification.
+
+    Returns:
+        (candidate_text, candidate_meta) where meta tracks expected label per candidate.
+    """
     all_rel_types = relation_types or set(DEFAULT_RELATION_TYPES)
     relations = sample.get("relations", [])
     entities = sample.get("entities", [])
     if not relations or not entities:
-        return ""
+        return "", []
 
-    candidates = list(relations)
+    candidates = []
+    meta = []
 
-    # Add 1-2 wrong candidates
+    # Gold candidates: expected = supported
+    for r in relations:
+        candidates.append(r)
+        meta.append({"expected": "yes", "is_negative": False})
+
+    # Add 1-2 wrong candidates: expected = unsupported
     num_wrong = min(2, len(relations))
     for rel in random.sample(relations, num_wrong):
         strategy = random.choice(["wrong_relation", "schema_violation"])
@@ -259,8 +308,8 @@ def generate_candidate_negatives_re(
                 "tail": rel["tail"], "tail_type": rel["tail_type"],
                 "is_negative": True, "negative_type": "wrong_relation",
             })
+            meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_relation"})
         elif strategy == "schema_violation":
-            # Pick a relation that violates schema
             for r in random.sample(list(all_rel_types), 3):
                 if not check_schema_validity(rel["head_type"], r, rel["tail_type"], relation_constraints):
                     candidates.append({
@@ -269,13 +318,19 @@ def generate_candidate_negatives_re(
                         "tail": rel["tail"], "tail_type": rel["tail_type"],
                         "is_negative": True, "negative_type": "schema_violation",
                     })
+                    meta.append({"expected": "no", "is_negative": True, "negative_type": "schema_violation"})
                     break
 
-    random.shuffle(candidates)
-    return "\n".join(
+    indices = list(range(len(candidates)))
+    random.shuffle(indices)
+    candidates = [candidates[i] for i in indices]
+    meta = [meta[i] for i in indices]
+
+    text = "\n".join(
         f"[H] {c['head']} [T] {c['head_type']} [R] {c['label']} [O] {c['tail']} [T] {c['tail_type']}"
         for c in candidates
     )
+    return text, meta
 
 
 # ============================================================
@@ -441,18 +496,28 @@ def augment_sample_sprd(
 
     # Module B: Bidirectional verification (discriminative)
     if task_type == "ner":
-        candidates = generate_candidate_negatives_ner(sample, entity_types)
+        candidates, candidate_meta = generate_candidate_negatives_ner(sample, entity_types)
     else:
-        candidates = generate_candidate_negatives_re(sample, entity_types, relation_types, relation_constraints)
+        candidates, candidate_meta = generate_candidate_negatives_re(sample, entity_types, relation_types, relation_constraints)
 
-    verification = verify_candidates(client, sample, task_type, candidates)
+    verification = verify_candidates(client, sample, task_type, candidates, candidate_meta)
 
-    # Module C: Multi-teacher candidates (if available)
+    # Module C: Multi-teacher purification (if available)
     multi_teacher_evidence = []
+    purified_entities, purified_relations = [], []
     if multi_teacher_clients:
         multi_teacher_evidence = generate_multi_teacher_candidates(
             multi_teacher_clients, sample, task_type,
         )
+        if multi_teacher_evidence:
+            purified_entities, purified_relations = purify_multi_teacher_output(
+                multi_teacher_evidence=multi_teacher_evidence,
+                original_text=sample["text"],
+                task_type=task_type,
+                gold_entities=sample.get("entities"),
+                gold_relations=sample.get("relations"),
+                relation_constraints=relation_constraints,
+            )
 
     # Module D: Schema-valid hard negatives
     if task_type == "ner":
@@ -463,15 +528,19 @@ def augment_sample_sprd(
     # Build result
     result = dict(sample)
     result["forward_reasoning"] = schema_evidence
-    result["backward_text"] = verification["verification_text"]
-    result["backward_pred"] = linearize_sample(sample)
-    result["verification_all_supported"] = verification["all_supported"]
-    result["is_consistent"] = verification["all_supported"]
+    result["verification_reasoning"] = verification["verification_text"]
+    result["verification_pred"] = linearize_sample(sample)
+    result["verification_consistent"] = verification["is_consistent"]
+    result["is_consistent"] = verification["is_consistent"]
     result["is_hard_negative"] = False
 
     # Multi-teacher data (for purification in training)
     if multi_teacher_evidence:
         result["multi_teacher_evidence"] = multi_teacher_evidence
+    if purified_entities:
+        result["purified_entities"] = purified_entities
+    if purified_relations:
+        result["purified_relations"] = purified_relations
 
     return result, hard_negatives
 
@@ -538,9 +607,9 @@ def augment_dataset_sprd(
             logger.error(f"Error processing sample {i}: {e}")
             result = dict(sample)
             result["forward_reasoning"] = ""
-            result["backward_text"] = ""
-            result["backward_pred"] = ""
-            result["verification_all_supported"] = False
+            result["verification_reasoning"] = ""
+            result["verification_pred"] = ""
+            result["verification_consistent"] = False
             result["is_consistent"] = False
             result["is_hard_negative"] = False
             results.append(result)
@@ -573,8 +642,9 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-    # 加载 schema 配置
-    schema = load_schema_from_config(args.config)
+    # 加载 schema 配置 (config > data auto-detect > defaults)
+    data = load_jsonl(args.dataset_path)
+    schema = load_schema_from_config(args.config, data=data)
     logger.info(f"Schema: {len(schema['entity_types'])} entity types, "
                 f"{len(schema['relation_types'])} relation types, "
                 f"{len(schema['relation_constraints'])} relation constraints")

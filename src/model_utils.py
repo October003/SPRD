@@ -25,7 +25,7 @@ class QualityScorer:
         "CON": {"head": ["VAR", "GENE"], "tail": ["CROP", "GENE", "CHR"]},
         "USE": {"head": ["VAR", "CROP"], "tail": ["BM"]},
         "HAS": {"head": ["VAR", "CROP"], "tail": ["TRT", "ABS"]},
-        "AFF": {"head": ["ABS", "GENE", "QTL", "BIS"], "tail": ["TRT"]},
+        "AFF": {"head": ["ABS", "GENE", "QTL", "MRK", "BIS"], "tail": ["TRT"]},
         "OCI": {"head": ["TRT", "ABS"], "tail": ["GST"]},
         "LOI": {"head": ["MRK", "QTL", "GENE"], "tail": ["CHR", "QTL"]},
     }

@@ -84,7 +84,7 @@ schema:
       head: [VAR, CROP]
       tail: [TRT, ABS]
     AFF:
-      head: [ABS, GENE, QTL, BIS]
+      head: [ABS, GENE, QTL, MRK, BIS]
       tail: [TRT]
     OCI:
       head: [TRT, ABS]
