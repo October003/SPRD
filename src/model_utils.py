@@ -20,18 +20,10 @@ class QualityScorer:
     4. Length appropriateness
     """
 
-    # 默认 schema（当前数据集），可通过构造函数覆盖
-    DEFAULT_RELATION_CONSTRAINTS = {
-        "CON": {"head": ["VAR", "GENE"], "tail": ["CROP", "GENE", "CHR"]},
-        "USE": {"head": ["VAR", "CROP"], "tail": ["BM"]},
-        "HAS": {"head": ["VAR", "CROP"], "tail": ["TRT", "ABS"]},
-        "AFF": {"head": ["ABS", "GENE", "QTL", "MRK", "BIS"], "tail": ["TRT"]},
-        "OCI": {"head": ["TRT", "ABS"], "tail": ["GST"]},
-        "LOI": {"head": ["MRK", "QTL", "GENE"], "tail": ["CHR", "QTL"]},
-    }
-
-    def __init__(self, relation_constraints: dict = None):
-        self.relation_constraints = relation_constraints or self.DEFAULT_RELATION_CONSTRAINTS
+    def __init__(self, schema: dict = None):
+        from schema import is_schema_valid, DEFAULT_RELATION_CONSTRAINTS
+        self._is_schema_valid = is_schema_valid
+        self.schema = schema or {"relation_constraints": DEFAULT_RELATION_CONSTRAINTS}
 
     def score(self, rationale: str, entities: List[Dict] = None, relations: List[Dict] = None) -> float:
         """Compute rationale quality score (0-1)."""
@@ -51,7 +43,7 @@ class QualityScorer:
             # Schema validity bonus
             schema_valid = sum(
                 1 for r in relations
-                if self._check_schema(r.get('head_type', ''), r.get('label', ''), r.get('tail_type', ''))
+                if self._is_schema_valid(r.get('head_type', ''), r.get('label', ''), r.get('tail_type', ''), self.schema)
             )
             scores.append(schema_valid / len(relations))
 
@@ -59,14 +51,6 @@ class QualityScorer:
         scores.append(len_score)
 
         return sum(scores) / len(scores) if scores else 0.5
-
-    def _check_schema(self, head_type: str, relation: str, tail_type: str) -> bool:
-        if relation not in self.relation_constraints:
-            return False
-        rc = self.relation_constraints[relation]
-        valid_heads = rc.get("head", []) if isinstance(rc, dict) else rc[0]
-        valid_tails = rc.get("tail", []) if isinstance(rc, dict) else rc[1]
-        return head_type in valid_heads and tail_type in valid_tails
 
 
 def compute_contrastive_loss(pos_loss, neg_losses, quality_scores=None, margin=0.5, beta=0.5):
@@ -334,50 +318,61 @@ class CausalLMTrainer(Trainer):
             return loss
 
     def _loss_combined(self, model, inputs, return_outputs):
-        pred_outputs = model(**inputs["pred"])
-        pred_loss = self._reduce_loss(pred_outputs.loss)
-        loss = self.alpha * pred_loss
+        loss = None
+        pred_outputs = None
 
-        if "expl" in inputs:
+        if self.alpha > 0 and "pred" in inputs:
+            pred_outputs = model(**inputs["pred"])
+            pred_loss = self._reduce_loss(pred_outputs.loss)
+            loss = self.alpha * pred_loss
+
+        if self.beta > 0 and "expl" in inputs:
             expl_outputs = model(**inputs["expl"])
-            loss += self.beta * self._reduce_loss(expl_outputs.loss)
+            expl_loss = self.beta * self._reduce_loss(expl_outputs.loss)
+            loss = expl_loss if loss is None else loss + expl_loss
             del expl_outputs
             gc.collect()
             torch.cuda.empty_cache()
 
-        reasoning_loss = pred_loss.new_zeros(())
+        reasoning_loss = None
         reasoning_count = 0
         if "fr" in inputs:
             fr_outputs = model(**inputs["fr"])
-            reasoning_loss += self._reduce_loss(fr_outputs.loss)
+            reasoning_loss = self._reduce_loss(fr_outputs.loss)
             reasoning_count += 1
             del fr_outputs
             gc.collect()
             torch.cuda.empty_cache()
         if "br" in inputs:
             br_outputs = model(**inputs["br"])
-            reasoning_loss += self._reduce_loss(br_outputs.loss)
+            br_loss = self._reduce_loss(br_outputs.loss)
+            reasoning_loss = br_loss if reasoning_loss is None else reasoning_loss + br_loss
             reasoning_count += 1
             del br_outputs
             gc.collect()
             torch.cuda.empty_cache()
 
-        if reasoning_count > 0:
-            loss += self.gamma * reasoning_loss / reasoning_count
+        if reasoning_count > 0 and self.gamma > 0:
+            reasoning_term = self.gamma * reasoning_loss / reasoning_count
+            loss = reasoning_term if loss is None else loss + reasoning_term
 
-        # Verify task (Module B)
         if "vr" in inputs:
             vr_outputs = model(**inputs["vr"])
-            loss += self.gamma * self._reduce_loss(vr_outputs.loss)
+            vr_loss = self.gamma * self._reduce_loss(vr_outputs.loss)
+            loss = vr_loss if loss is None else loss + vr_loss
             del vr_outputs
             gc.collect()
             torch.cuda.empty_cache()
 
+        if loss is None:
+            loss = torch.tensor(0.0, device=next(model.parameters()).device, requires_grad=True)
+
         if return_outputs:
-            return loss, {"pred": pred_outputs}
-        del pred_outputs
-        gc.collect()
-        torch.cuda.empty_cache()
+            return loss, {"pred": pred_outputs} if pred_outputs is not None else {}
+        if pred_outputs is not None:
+            del pred_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
         return loss
 
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None, **gen_kwargs):
@@ -924,50 +919,65 @@ class SPRDTrainer(CausalLMTrainer):
         return result
 
     def _loss_with_weights(self, model, inputs, alpha, beta, gamma, return_outputs=False):
-        pred_outputs = model(**inputs["pred"])
-        pred_loss = self._reduce_loss(pred_outputs.loss)
-        loss = alpha * pred_loss
+        loss = None
+        pred_outputs = None
 
-        if "expl" in inputs:
+        # Only compute pred loss when alpha > 0 (skip for verify-only batches)
+        if alpha > 0 and "pred" in inputs:
+            pred_outputs = model(**inputs["pred"])
+            pred_loss = self._reduce_loss(pred_outputs.loss)
+            loss = alpha * pred_loss
+
+        # Only compute explain loss when beta > 0
+        if beta > 0 and "expl" in inputs:
             expl_outputs = model(**inputs["expl"])
-            loss += beta * self._reduce_loss(expl_outputs.loss)
+            expl_loss = beta * self._reduce_loss(expl_outputs.loss)
+            loss = expl_loss if loss is None else loss + expl_loss
             del expl_outputs
             gc.collect()
             torch.cuda.empty_cache()
 
-        reasoning_loss = pred_loss.new_zeros(())
+        # Forward/backward reasoning losses
+        reasoning_loss = None
         reasoning_count = 0
         if "fr" in inputs:
             fr_outputs = model(**inputs["fr"])
-            reasoning_loss += self._reduce_loss(fr_outputs.loss)
+            reasoning_loss = self._reduce_loss(fr_outputs.loss)
             reasoning_count += 1
             del fr_outputs
             gc.collect()
             torch.cuda.empty_cache()
         if "br" in inputs:
             br_outputs = model(**inputs["br"])
-            reasoning_loss += self._reduce_loss(br_outputs.loss)
+            br_loss = self._reduce_loss(br_outputs.loss)
+            reasoning_loss = br_loss if reasoning_loss is None else reasoning_loss + br_loss
             reasoning_count += 1
             del br_outputs
             gc.collect()
             torch.cuda.empty_cache()
 
-        if reasoning_count > 0:
-            loss += gamma * reasoning_loss / reasoning_count
+        if reasoning_count > 0 and gamma > 0:
+            reasoning_term = gamma * reasoning_loss / reasoning_count
+            loss = reasoning_term if loss is None else loss + reasoning_term
 
         # Verify task (Module B): candidate verification loss
         if "vr" in inputs:
             vr_outputs = model(**inputs["vr"])
-            loss += gamma * self._reduce_loss(vr_outputs.loss)
+            vr_loss = gamma * self._reduce_loss(vr_outputs.loss)
+            loss = vr_loss if loss is None else loss + vr_loss
             del vr_outputs
             gc.collect()
             torch.cuda.empty_cache()
 
+        if loss is None:
+            loss = torch.tensor(0.0, device=next(model.parameters()).device, requires_grad=True)
+
         if return_outputs:
-            return loss, {"pred": pred_outputs}
-        del pred_outputs
-        gc.collect()
-        torch.cuda.empty_cache()
+            return loss, {"pred": pred_outputs} if pred_outputs is not None else {}
+        if pred_outputs is not None:
+            del pred_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
         return loss
 
     def _save_snapshot(self):
@@ -1263,40 +1273,51 @@ class UIETrainer(Seq2SeqTrainer):
         return loss
 
     def _loss_combined(self, model, inputs, return_outputs):
-        pred_outputs = model(**inputs["pred"])
-        pred_loss = self._reduce_loss(pred_outputs.loss)
-        loss = self.alpha * pred_loss
+        loss = None
+        pred_outputs = None
 
-        if "expl" in inputs:
+        if self.alpha > 0 and "pred" in inputs:
+            pred_outputs = model(**inputs["pred"])
+            pred_loss = self._reduce_loss(pred_outputs.loss)
+            loss = self.alpha * pred_loss
+
+        if self.beta > 0 and "expl" in inputs:
             expl_outputs = model(**inputs["expl"])
-            loss += self.beta * self._reduce_loss(expl_outputs.loss)
+            expl_loss = self.beta * self._reduce_loss(expl_outputs.loss)
+            loss = expl_loss if loss is None else loss + expl_loss
             del expl_outputs
             gc.collect()
             torch.cuda.empty_cache()
 
-        reasoning_loss = pred_loss.new_zeros(())
+        reasoning_loss = None
         reasoning_count = 0
         if "fr" in inputs:
             fr_outputs = model(**inputs["fr"])
-            reasoning_loss += self._reduce_loss(fr_outputs.loss)
+            reasoning_loss = self._reduce_loss(fr_outputs.loss)
             reasoning_count += 1
             del fr_outputs
             gc.collect()
             torch.cuda.empty_cache()
         if "br" in inputs:
             br_outputs = model(**inputs["br"])
-            reasoning_loss += self._reduce_loss(br_outputs.loss)
+            br_loss = self._reduce_loss(br_outputs.loss)
+            reasoning_loss = br_loss if reasoning_loss is None else reasoning_loss + br_loss
             reasoning_count += 1
             del br_outputs
             gc.collect()
             torch.cuda.empty_cache()
 
-        if reasoning_count > 0:
-            loss += self.gamma * reasoning_loss / reasoning_count
+        if reasoning_count > 0 and self.gamma > 0:
+            reasoning_term = self.gamma * reasoning_loss / reasoning_count
+            loss = reasoning_term if loss is None else loss + reasoning_term
+
+        if loss is None:
+            loss = torch.tensor(0.0, device=next(model.parameters()).device, requires_grad=True)
 
         if return_outputs:
-            return loss, {"pred": pred_outputs}
-        del pred_outputs
-        gc.collect()
-        torch.cuda.empty_cache()
+            return loss, {"pred": pred_outputs} if pred_outputs is not None else {}
+        if pred_outputs is not None:
+            del pred_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
         return loss

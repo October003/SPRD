@@ -39,23 +39,25 @@ def relation_to_tuple(r: Dict, sample_id: int = 0) -> Tuple:
 
 
 def compute_span_f1(preds: List[Dict], golds: List[Dict], task_type: str = "ner",
-                    sample_ids: List[int] = None) -> Dict[str, float]:
+                    sample_ids: List[int] = None,
+                    pred_sample_ids: List[int] = None,
+                    gold_sample_ids: List[int] = None) -> Dict[str, float]:
     """Compute micro-F1 with per-sample identity to avoid merging duplicates.
 
     Args:
-        sample_ids: Optional list of sample indices. If provided, each entity/relation
-                    is tagged with its sample_id so the same span in different samples
-                    is counted separately.
+        sample_ids: Shared sample indices for both preds and golds (legacy).
+        pred_sample_ids: Sample indices for predictions (takes priority over sample_ids).
+        gold_sample_ids: Sample indices for golds (takes priority over sample_ids).
     """
-    if sample_ids is None:
-        sample_ids = list(range(len(preds)))
+    p_sids = pred_sample_ids if pred_sample_ids is not None else (sample_ids if sample_ids is not None else list(range(len(preds))))
+    g_sids = gold_sample_ids if gold_sample_ids is not None else (sample_ids if sample_ids is not None else list(range(len(golds))))
 
     if task_type == "ner":
-        pred_set = {entity_to_tuple(e, sid) for e, sid in zip(preds, sample_ids)}
-        gold_set = {entity_to_tuple(e, sid) for e, sid in zip(golds, sample_ids)}
+        pred_set = {entity_to_tuple(e, sid) for e, sid in zip(preds, p_sids)}
+        gold_set = {entity_to_tuple(e, sid) for e, sid in zip(golds, g_sids)}
     else:
-        pred_set = {relation_to_tuple(r, sid) for r, sid in zip(preds, sample_ids)}
-        gold_set = {relation_to_tuple(r, sid) for r, sid in zip(golds, sample_ids)}
+        pred_set = {relation_to_tuple(r, sid) for r, sid in zip(preds, p_sids)}
+        gold_set = {relation_to_tuple(r, sid) for r, sid in zip(golds, g_sids)}
 
     tp = len(pred_set & gold_set)
     fp = len(pred_set - gold_set)

@@ -24,8 +24,10 @@ from prompts import (
     SCHEMA_EVIDENCE_PROMPTS,
     VERIFICATION_PROMPTS,
     HARD_NEGATIVE_SCHEMA_PROMPTS,
+    format_relation_schema,
+    format_entity_types,
 )
-from purification import purify_multi_teacher_output, purify_teacher_outputs
+from purification import purify_multi_teacher_output, purify_teacher_outputs, parse_evidence_entities, parse_evidence_relations
 from schema import (
     DEFAULT_ENTITY_TYPES, DEFAULT_RELATION_TYPES, DEFAULT_RELATION_CONSTRAINTS,
     load_schema, is_schema_valid, schema_score, get_legacy_constraints,
@@ -51,17 +53,6 @@ def _normalize_text(text: str) -> str:
     return re.sub(r'\s+', ' ', text.strip().lower())
 
 
-def check_schema_validity(head_type: str, relation: str, tail_type: str,
-                          relation_constraints: dict = None) -> bool:
-    """Check if a relation triple satisfies schema constraints."""
-    constraints = relation_constraints or DEFAULT_RELATION_CONSTRAINTS
-    if relation not in constraints:
-        return False
-    rc = constraints[relation]
-    valid_heads = rc.get("head", []) if isinstance(rc, dict) else rc[0]
-    valid_tails = rc.get("tail", []) if isinstance(rc, dict) else rc[1]
-    return head_type in valid_heads and tail_type in valid_tails
-
 
 # ============================================================
 # Module A: Schema-aware Evidence Generation
@@ -71,11 +62,13 @@ def generate_schema_evidence(
     client: DeepSeekClient,
     sample: Dict,
     task_type: str,
+    schema: dict = None,
 ) -> str:
     """Generate IE-specific structured evidence for a sample.
 
     Uses SCHEMA_EVIDENCE_PROMPTS instead of generic CoT rationale.
     Evidence focuses on: span boundaries, triggers, schema validity.
+    Schema is dynamically injected from configs/schema.yaml.
     """
     text = sample["text"]
     # Use task-specific linearization to match prompt format
@@ -84,9 +77,23 @@ def generate_schema_evidence(
     else:
         linearized = linearize_relations(sample.get("relations", []))
 
-    prompt = SCHEMA_EVIDENCE_PROMPTS[task_type].format(
-        text=text, linearized=linearized,
-    )
+    # Build format kwargs with schema injection
+    fmt_kwargs = {"text": text, "linearized": linearized}
+    if schema:
+        if task_type == "ner":
+            fmt_kwargs["entity_types_description"] = format_entity_types(schema)
+        else:
+            fmt_kwargs["schema_description"] = format_relation_schema(schema)
+            fmt_kwargs["entity_types_flat"] = ", ".join(sorted(schema.get("entity_types", set())))
+    else:
+        # Fallback defaults
+        if task_type == "ner":
+            fmt_kwargs["entity_types_description"] = "CROP, VAR, TRT, GST, GENE, QTL, MRK, CHR, BM, CROSS, ABS, BIS"
+        else:
+            fmt_kwargs["schema_description"] = "CON, USE, HAS, AFF, OCI, LOI"
+            fmt_kwargs["entity_types_flat"] = "CROP, VAR, TRT, GST, GENE, QTL, MRK, CHR, BM, CROSS, ABS, BIS"
+
+    prompt = SCHEMA_EVIDENCE_PROMPTS[task_type].format(**fmt_kwargs)
     return client.generate(prompt)
 
 
@@ -100,6 +107,7 @@ def verify_candidates(
     task_type: str,
     candidates: str,
     candidate_meta: List[Dict] = None,
+    schema: dict = None,
 ) -> Dict[str, Any]:
     """Discriminative verification: check if candidates are supported by text.
 
@@ -112,9 +120,14 @@ def verify_candidates(
     """
     text = sample["text"]
 
-    prompt = VERIFICATION_PROMPTS[task_type].format(
-        text=text, candidates=candidates,
-    )
+    # Build format kwargs with schema injection
+    fmt_kwargs = {"text": text, "candidates": candidates}
+    if schema and task_type == "re":
+        fmt_kwargs["schema_description"] = format_relation_schema(schema)
+    elif task_type == "re":
+        fmt_kwargs["schema_description"] = "CON, USE, HAS, AFF, OCI, LOI"
+
+    prompt = VERIFICATION_PROMPTS[task_type].format(**fmt_kwargs)
     verification = client.generate(prompt)
 
     # Parse per-candidate [SUPPORTED] tags
@@ -161,7 +174,7 @@ def generate_candidate_negatives_ner(
     # Gold candidates: expected = supported
     for e in entities:
         candidates.append(e)
-        meta.append({"expected": "yes", "is_negative": False})
+        meta.append({"expected": "yes", "is_negative": False, "candidate": e})
 
     # Add 1-2 wrong candidates: expected = unsupported
     num_wrong = min(2, len(entities))
@@ -171,26 +184,28 @@ def generate_candidate_negatives_ner(
         if strategy == "wrong_type":
             wrong_types = list(all_types - {entity["label"]})
             wrong_type = random.choice(wrong_types)
-            candidates.append({
+            wrong_candidate = {
                 "text": entity["text"],
                 "label": wrong_type,
                 "is_negative": True,
                 "negative_type": "wrong_type",
-            })
-            meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_type"})
+            }
+            candidates.append(wrong_candidate)
+            meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_type", "candidate": wrong_candidate})
         elif strategy == "wrong_boundary":
             words = sample["text"].split()
             if len(words) > 4:
                 start = random.randint(0, max(0, len(words) - 3))
                 span_len = random.randint(1, 3)
                 fake_text = " ".join(words[start:start + span_len])
-                candidates.append({
+                wrong_candidate = {
                     "text": fake_text,
                     "label": entity["label"],
                     "is_negative": True,
                     "negative_type": "wrong_boundary",
-                })
-                meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_boundary"})
+                }
+                candidates.append(wrong_candidate)
+                meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_boundary", "candidate": wrong_candidate})
 
     indices = list(range(len(candidates)))
     random.shuffle(indices)
@@ -224,7 +239,7 @@ def generate_candidate_negatives_re(
     # Gold candidates: expected = supported
     for r in relations:
         candidates.append(r)
-        meta.append({"expected": "yes", "is_negative": False})
+        meta.append({"expected": "yes", "is_negative": False, "candidate": r})
 
     # Add 1-2 wrong candidates: expected = unsupported
     num_wrong = min(2, len(relations))
@@ -234,23 +249,25 @@ def generate_candidate_negatives_re(
         if strategy == "wrong_relation":
             wrong_rels = list(all_rel_types - {rel["label"]})
             wrong_rel = random.choice(wrong_rels)
-            candidates.append({
+            wrong_candidate = {
                 "head": rel["head"], "head_type": rel["head_type"],
                 "label": wrong_rel,
                 "tail": rel["tail"], "tail_type": rel["tail_type"],
                 "is_negative": True, "negative_type": "wrong_relation",
-            })
-            meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_relation"})
+            }
+            candidates.append(wrong_candidate)
+            meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_relation", "candidate": wrong_candidate})
         elif strategy == "schema_violation":
             for r in random.sample(list(all_rel_types), 3):
-                if not check_schema_validity(rel["head_type"], r, rel["tail_type"], relation_constraints):
-                    candidates.append({
+                if not is_schema_valid(rel["head_type"], r, rel["tail_type"], {"relation_constraints": relation_constraints}):
+                    wrong_candidate = {
                         "head": rel["head"], "head_type": rel["head_type"],
                         "label": r,
                         "tail": rel["tail"], "tail_type": rel["tail_type"],
                         "is_negative": True, "negative_type": "schema_violation",
-                    })
-                    meta.append({"expected": "no", "is_negative": True, "negative_type": "schema_violation"})
+                    }
+                    candidates.append(wrong_candidate)
+                    meta.append({"expected": "no", "is_negative": True, "negative_type": "schema_violation", "candidate": wrong_candidate})
                     break
 
     indices = list(range(len(candidates)))
@@ -335,7 +352,7 @@ def generate_schema_hard_negatives_re(
     # Strategy: schema-valid hard negative (same entity pair, different valid relation)
     valid_wrong_rels = []
     for r in all_rel_types - {rel["label"]}:
-        if check_schema_validity(rel["head_type"], r, rel["tail_type"], relation_constraints):
+        if is_schema_valid(rel["head_type"], r, rel["tail_type"], {"relation_constraints": relation_constraints}):
             valid_wrong_rels.append(r)
 
     if valid_wrong_rels:
@@ -375,6 +392,7 @@ def generate_multi_teacher_candidates(
     task_type: str,
     num_candidates: int = 3,
     temperatures: Optional[List[float]] = None,
+    schema: dict = None,
 ) -> List[str]:
     """Generate candidates from multiple teachers for later purification.
 
@@ -388,12 +406,7 @@ def generate_multi_teacher_candidates(
     for i, client in enumerate(clients[:num_candidates]):
         try:
             temp = temperatures[i] if i < len(temperatures) else 0.8
-            text = sample["text"]
-            linearized = sample.get("linearized") or linearize_sample(sample)
-            prompt = SCHEMA_EVIDENCE_PROMPTS[task_type].format(
-                text=text, linearized=linearized,
-            )
-            evidence = client.generate(prompt, temperature=temp)
+            evidence = generate_schema_evidence(client, sample, task_type, schema=schema)
             candidates.append(evidence)
         except Exception as e:
             logger.warning(f"Teacher generation failed: {e}")
@@ -432,13 +445,14 @@ def _build_verify_examples(
         evidence = evidence_spans[i].strip() if i < len(evidence_spans) else ""
         error_type = error_types[i].strip() if i < len(error_types) else ("none" if is_supported else "unknown")
 
-        # Build candidate string
+        # Build candidate string from the actual candidate stored in meta
+        cand = meta.get("candidate", {})
         if task_type == "ner":
-            cand_str = f"[E] {meta.get('text', '')} [T] {meta.get('label', '')}"
+            cand_str = f"[E] {cand.get('text', '')} [T] {cand.get('label', '')}"
         else:
             cand_str = (
-                f"[H] {meta.get('head', '')} [T] {meta.get('head_type', '')} "
-                f"[R] {meta.get('label', '')} [O] {meta.get('tail', '')} [T] {meta.get('tail_type', '')}"
+                f"[H] {cand.get('head', '')} [T] {cand.get('head_type', '')} "
+                f"[R] {cand.get('label', '')} [O] {cand.get('tail', '')} [T] {cand.get('tail_type', '')}"
             )
 
         verify_input = f"text: {text}\n[CANDIDATE] {cand_str}"
@@ -498,24 +512,24 @@ def augment_one_task_with_multi_teachers(
             teacher_name = f"teacher_{len(teacher_outputs)}"
 
         try:
-            evidence = generate_schema_evidence(teacher, sample, task_type)
+            evidence = generate_schema_evidence(teacher, sample, task_type, schema=schema)
         except Exception as e:
             logger.warning(f"[{teacher_name}] Evidence generation failed: {e}")
             evidence = ""
 
         try:
-            verification = verify_candidates(teacher, sample, task_type, candidates, candidate_meta)
+            verification = verify_candidates(teacher, sample, task_type, candidates, candidate_meta, schema=schema)
         except Exception as e:
             logger.warning(f"[{teacher_name}] Verification failed: {e}")
             verification = {"verification_text": "", "is_consistent": False}
 
         # Parse teacher's output into structured entities/relations
         if task_type == "ner":
-            parsed_entities = parse_entities(evidence) if evidence else []
+            parsed_entities = parse_evidence_entities(evidence) if evidence else []
             parsed_relations = []
         else:
             parsed_entities = []
-            parsed_relations = parse_relations(evidence) if evidence else []
+            parsed_relations = parse_evidence_relations(evidence) if evidence else []
 
         teacher_info = getattr(teacher, 'cfg', None)
         teacher_outputs.append({
@@ -545,11 +559,14 @@ def augment_one_task_with_multi_teachers(
     result["purified_evidence"] = purified["purified_evidence"]
     result["purified_entities"] = purified["purified_entities"]
     result["purified_relations"] = purified["purified_relations"]
-    result["verification_examples"] = purified["verification_examples"]
+    result["verify_examples"] = purified["verify_examples"]
     result["contrastive_candidates"] = purified["contrastive_candidates"]
     result["purification_report"] = purified["report"]
     result["forward_reasoning"] = purified["purified_evidence"]
-    result["is_consistent"] = all(t.get("verification_consistent", False) for t in teacher_outputs)
+    # Majority vote for consistency (not all-or-nothing)
+    num_consistent = sum(t.get("verification_consistent", False) for t in teacher_outputs)
+    result["is_consistent"] = num_consistent >= max(1, len(teacher_outputs) // 2)
+    result["teacher_consistency_ratio"] = num_consistent / max(len(teacher_outputs), 1)
     result["is_hard_negative"] = False
 
     return result
@@ -582,14 +599,14 @@ def augment_sample_for_task(
         return result, hard_negatives
 
     # Single-teacher mode
-    schema_evidence = generate_schema_evidence(client, sample, task_type)
+    schema_evidence = generate_schema_evidence(client, sample, task_type, schema=schema)
 
     if task_type == "ner":
         candidates, candidate_meta = generate_candidate_negatives_ner(sample, entity_types)
     else:
         candidates, candidate_meta = generate_candidate_negatives_re(sample, entity_types, relation_types, relation_constraints)
 
-    verification = verify_candidates(client, sample, task_type, candidates, candidate_meta)
+    verification = verify_candidates(client, sample, task_type, candidates, candidate_meta, schema=schema)
     verify_examples = _build_verify_examples(sample, task_type, candidates, candidate_meta, verification["verification_text"])
 
     if task_type == "ner":
@@ -676,14 +693,25 @@ def augment_dataset_sprd(
 
     if resume and os.path.exists(output_path):
         results = load_jsonl(output_path)
-        processed_texts = {s["text"] for s in results if not s.get("is_hard_negative")}
+        processed_keys = {
+            (s["text"], s.get("task_type"))
+            for s in results
+            if not s.get("is_hard_negative")
+        }
         for idx, sample in enumerate(data):
-            if sample["text"] not in processed_texts:
+            needed_tasks = []
+            if sample.get("entities"):
+                needed_tasks.append("ner")
+            if sample.get("relations"):
+                needed_tasks.append("re")
+            if not needed_tasks:
+                needed_tasks = ["ner"]
+            if not all((sample["text"], t) in processed_keys for t in needed_tasks):
                 start_idx = idx
                 break
         else:
             start_idx = len(data)
-        logger.info(f"Resuming from index {start_idx} ({len(processed_texts)} texts already processed)")
+        logger.info(f"Resuming from index {start_idx} ({len(processed_keys)} text+task pairs already processed)")
 
     # Determine mode
     multi_teacher_clients = teachers if teachers and len(teachers) > 1 else None

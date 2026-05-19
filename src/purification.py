@@ -748,19 +748,42 @@ def purify_teacher_outputs(
         })
 
     # Build verification examples from teacher outputs
-    verification_examples = []
+    # Each example has verify_input/verify_target for direct use in training
+    verify_examples = []
     for t_out in teacher_outputs:
         verification = t_out.get("verification", "")
         supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification, re.IGNORECASE)
         evidence_spans = re.findall(r'\[EVIDENCE\]\s*(.*?)(?=\[|$)', verification, re.IGNORECASE)
         error_types = re.findall(r'\[ERROR_TYPE\]\s*(\w+)', verification, re.IGNORECASE)
 
+        # Get candidate info from the original candidate_meta if available
+        # Fall back to building from gold labels
+        gold_ents = gold_entities or []
+        gold_rels = gold_relations or []
+
         for i, tag in enumerate(supported_tags):
             is_supported = tag.strip().lower() == "yes"
             evidence = evidence_spans[i].strip() if i < len(evidence_spans) else ""
             error_type = error_types[i].strip() if i < len(error_types) else ("none" if is_supported else "unknown")
-            verification_examples.append({
+
+            # Build candidate string for verify_input
+            # Use gold labels as candidates (since teacher verification was done against them)
+            if task_type == "ner" and i < len(gold_ents):
+                e = gold_ents[i]
+                cand_str = f"[E] {e['text']} [T] {e['label']}"
+            elif task_type == "re" and i < len(gold_rels):
+                r = gold_rels[i]
+                cand_str = f"[H] {r['head']} [T] {r.get('head_type', '')} [R] {r.get('label', '')} [O] {r['tail']} [T] {r.get('tail_type', '')}"
+            else:
+                cand_str = f"candidate_{i}"
+
+            verify_input = f"text: {text}\n[CANDIDATE] {cand_str}"
+            verify_target = f"[SUPPORTED] {'Yes' if is_supported else 'No'} [EVIDENCE] {evidence} [ERROR_TYPE] {error_type}"
+
+            verify_examples.append({
                 "teacher": t_out.get("teacher", ""),
+                "verify_input": verify_input,
+                "verify_target": verify_target,
                 "is_supported": is_supported,
                 "evidence": evidence,
                 "error_type": error_type,
@@ -784,7 +807,7 @@ def purify_teacher_outputs(
         "purified_evidence": purified_evidence,
         "purified_entities": final_entities,
         "purified_relations": final_relations,
-        "verification_examples": verification_examples,
+        "verify_examples": verify_examples,
         "contrastive_candidates": contrastive_candidates,
         "schema_invalid_negatives": schema_invalid_negatives,
         "report": report,

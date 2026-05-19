@@ -50,45 +50,7 @@ data:
   dataset_dir: dataset
   augmented_path: dataset/train_augmented_sprd.json
 
-# IE Schema: 数据集特定的实体/关系类型定义
-# 不同数据集可修改此配置
+# IE Schema: 单一来源 configs/schema.yaml
+# 不要在其他文件中硬编码 schema，统一从 schema.py 加载
 schema:
-  entity_types:
-    - CROP
-    - VAR
-    - TRT
-    - GST
-    - GENE
-    - QTL
-    - MRK
-    - CHR
-    - BM
-    - CROSS
-    - ABS
-    - BIS
-  relation_types:
-    - CON
-    - USE
-    - HAS
-    - AFF
-    - OCI
-    - LOI
-  relation_constraints:
-    CON:
-      head: [VAR, GENE]
-      tail: [CROP, GENE, CHR]
-    USE:
-      head: [VAR, CROP]
-      tail: [BM]
-    HAS:
-      head: [VAR, CROP]
-      tail: [TRT, ABS]
-    AFF:
-      head: [ABS, GENE, QTL, MRK, BIS]
-      tail: [TRT]
-    OCI:
-      head: [TRT, ABS]
-      tail: [GST]
-    LOI:
-      head: [MRK, QTL, GENE]
-      tail: [CHR, QTL]
+  config_path: configs/schema.yaml

@@ -30,17 +30,16 @@ def parse_model_output(text: str, task_type: str):
 def compute_metrics_ner(preds: List[str], labels: List[str]) -> Dict[str, float]:
     all_preds = []
     all_golds = []
-    all_sids = []
+    pred_sids = []
+    gold_sids = []
     for i, (p, g) in enumerate(zip(preds, labels)):
         parsed_p = parse_model_output(p, "ner")
         parsed_g = parse_model_output(g, "ner")
         all_preds.extend(parsed_p)
         all_golds.extend(parsed_g)
-        all_sids.extend([i] * (len(parsed_p) + len(parsed_g)))
-    # Separate sids for preds and golds
-    pred_sids = all_sids[:len(all_preds)]
-    gold_sids = all_sids[len(all_preds):]
-    results = compute_span_f1(all_preds, all_golds, "ner", sample_ids=pred_sids)
+        pred_sids.extend([i] * len(parsed_p))
+        gold_sids.extend([i] * len(parsed_g))
+    results = compute_span_f1(all_preds, all_golds, "ner", pred_sample_ids=pred_sids, gold_sample_ids=gold_sids)
     # Per-entity-type metrics (no sample_id needed for type breakdown)
     type_metrics = compute_entity_type_f1(all_preds, all_golds)
     for ent_type, metrics in type_metrics.items():
@@ -53,16 +52,16 @@ def compute_metrics_ner(preds: List[str], labels: List[str]) -> Dict[str, float]
 def compute_metrics_re(preds: List[str], labels: List[str]) -> Dict[str, float]:
     all_preds = []
     all_golds = []
-    all_sids = []
+    pred_sids = []
+    gold_sids = []
     for i, (p, g) in enumerate(zip(preds, labels)):
         parsed_p = parse_model_output(p, "re")
         parsed_g = parse_model_output(g, "re")
         all_preds.extend(parsed_p)
         all_golds.extend(parsed_g)
-        all_sids.extend([i] * (len(parsed_p) + len(parsed_g)))
-    pred_sids = all_sids[:len(all_preds)]
-    gold_sids = all_sids[len(all_preds):]
-    results = compute_span_f1(all_preds, all_golds, "re", sample_ids=pred_sids)
+        pred_sids.extend([i] * len(parsed_p))
+        gold_sids.extend([i] * len(parsed_g))
+    results = compute_span_f1(all_preds, all_golds, "re", pred_sample_ids=pred_sids, gold_sample_ids=gold_sids)
     # Per-relation-type metrics
     type_metrics = compute_relation_type_f1(all_preds, all_golds)
     for rel_type, metrics in type_metrics.items():

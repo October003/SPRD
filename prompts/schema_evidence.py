@@ -2,7 +2,85 @@
 
 IE-specific evidence format replacing generic CoT rationales.
 Evidence focuses on: span boundaries, triggers, schema validity, and textual grounding.
+
+Schema is dynamically injected from configs/schema.yaml via format_relation_schema().
 """
+
+
+def format_relation_schema(schema: dict) -> str:
+    """Format relation schema for prompt injection.
+
+    Args:
+        schema: dict from schema.py with keys:
+            - relation_types: set of relation type strings
+            - relation_constraints: {rel: [{"head": [...], "tail": [...]}]}
+            - triggers: {rel: [trigger_words]}
+
+    Returns:
+        Formatted string describing all relation types and their constraints.
+    """
+    lines = []
+    relation_types = schema.get("relation_types", set())
+    constraints = schema.get("relation_constraints", {})
+    triggers = schema.get("triggers", {})
+
+    for rel in sorted(relation_types):
+        patterns = constraints.get(rel, [])
+        pattern_strs = []
+        for p in patterns:
+            heads = "/".join(sorted(p.get("head", [])))
+            tails = "/".join(sorted(p.get("tail", [])))
+            pattern_strs.append(f"{heads}→{tails}")
+
+        trigger_words = triggers.get(rel, [])
+        trigger_str = ", ".join(trigger_words) if trigger_words else ""
+
+        line = f"{rel}: {'; '.join(pattern_strs) if pattern_strs else 'unconstrained'}"
+        if trigger_str:
+            line += f"  triggers: [{trigger_str}]"
+        lines.append(line)
+
+    return "\n".join(lines)
+
+
+def format_entity_types(schema: dict) -> str:
+    """Format entity types for prompt injection.
+
+    Args:
+        schema: dict from schema.py with 'entity_types' as set or dict.
+
+    Returns:
+        Formatted string listing entity types with descriptions.
+    """
+    entity_types = schema.get("entity_types", set())
+
+    # Entity type descriptions (hardcoded domain knowledge)
+    ENTITY_DESCRIPTIONS = {
+        "CROP": "crop species (e.g., 谷子, maize)",
+        "VAR": "crop varieties/cultivars (e.g., 晋谷21号)",
+        "TRT": "traits or experimental conditions (e.g., 株高, 千粒重)",
+        "GST": "growth stage / phenological period (e.g., 出苗期, 拔节期)",
+        "GENE": "genes or gene symbols (e.g., Waxy, Rht-B1)",
+        "QTL": "quantitative trait loci (e.g., qPH3.1)",
+        "MRK": "molecular markers (e.g., SSR-Xgwm20)",
+        "CHR": "chromosomes (e.g., Chr1, Chr2)",
+        "BM": "breeding methods (e.g., 杂交育种, 回交)",
+        "CROSS": "parent lines or cross combinations (e.g., A×B)",
+        "ABS": "abiotic stress (e.g., 干旱胁迫, 盐胁迫)",
+        "BIS": "biotic stress (e.g., 螟虫, 蚜虫)",
+    }
+
+    if isinstance(entity_types, dict):
+        types = sorted(entity_types.keys())
+    else:
+        types = sorted(entity_types)
+
+    lines = []
+    for etype in types:
+        desc = ENTITY_DESCRIPTIONS.get(etype, "")
+        lines.append(f"{etype} — {desc}" if desc else etype)
+    return "\n".join(lines)
+
 
 SCHEMA_EVIDENCE_PROMPTS = {
     "ner": """You are an expert named entity recognizer in the agricultural/biological domain.
@@ -15,18 +93,7 @@ Gold entities:
 {linearized}
 
 ALLOWED entity types:
-CROP - crop species (e.g., 谷子, maize)
-VAR - crop varieties/cultivars (e.g., 晋谷21号)
-TRT - traits or experimental conditions (e.g., 株高, 千粒重)
-GST - growth stage / phenological period (e.g., 出苗期, 拔节期)
-GENE - genes or gene symbols (e.g., Waxy, Rht-B1)
-QTL - quantitative trait loci (e.g., qPH3.1)
-MRK - molecular markers (e.g., SSR-Xgwm20)
-CHR - chromosomes (e.g., Chr1, Chr2)
-BM - breeding methods (e.g., 杂交育种, 回交)
-CROSS - parent lines or cross combinations (e.g., A×B)
-ABS - abiotic stress (e.g., 干旱胁迫, 盐胁迫)
-BIS - biotic stress (e.g., 螟虫, 蚜虫)
+{entity_types_description}
 
 For EACH gold entity, generate structured evidence in EXACTLY this format:
 
@@ -48,14 +115,9 @@ Text: {text}
 Gold triples:
 {linearized}
 
-ALLOWED entity types: CROP, VAR, TRT, GST, GENE, QTL, MRK, CHR, BM, CROSS, ABS, BIS
+ALLOWED entity types: {entity_types_flat}
 ALLOWED relation types and schema constraints:
-CON (contains): VAR→CROP, GENE→GENE, QTL→CHR
-USE (uses): VAR→BM, CROP→BM
-HAS (has): VAR→TRT, VAR→ABS, CROP→TRT
-AFF (affects): ABS→TRT, GENE→TRT, QTL→TRT, MRK→TRT, BIS→TRT
-OCI (occurs in): TRT→GST, ABS→GST
-LOI (located in): MRK→CHR, QTL→CHR, GENE→CHR, MRK→QTL, GENE→QTL
+{schema_description}
 
 For EACH gold triple, generate structured evidence in EXACTLY this format:
 
@@ -87,7 +149,7 @@ For EACH candidate, determine if it is supported by the text and output in EXACT
 [ENTITY] <entity text>
 [TYPE] <entity type>
 [SUPPORTED] <Yes or No>
-[EVIDENCE_SPAN] <exact span from text, or "not found">
+[EVIDENCE] <exact span from text, or "not found">
 [ERROR_TYPE] <none / wrong_boundary / wrong_type / hallucinated / ambiguous>
 
 Process all candidates.""",
@@ -102,12 +164,7 @@ Candidate triples to verify:
 {candidates}
 
 ALLOWED relation types and schema constraints:
-CON: VAR→CROP, GENE→GENE, QTL→CHR
-USE: VAR→BM, CROP→BM
-HAS: VAR→TRT, VAR→ABS, CROP→TRT
-AFF: ABS→TRT, GENE→TRT, QTL→TRT, MRK→TRT, BIS→TRT
-OCI: TRT→GST, ABS→GST
-LOI: MRK→CHR, QTL→CHR, GENE→CHR, MRK→QTL, GENE→QTL
+{schema_description}
 
 For EACH candidate triple, determine if it is supported by the text and output in EXACTLY this format:
 
@@ -115,7 +172,7 @@ For EACH candidate triple, determine if it is supported by the text and output i
 [RELATION] <relation>
 [TAIL] <object> ([TYPE] <tail_type>)
 [SUPPORTED] <Yes or No>
-[EVIDENCE_SENTENCE] <exact sentence supporting this, or "not supported">
+[EVIDENCE] <exact sentence supporting this, or "not supported">
 [SCHEMA_VALID] <Yes or No - does head_type-relation-tail_type satisfy schema constraints>
 [ERROR_TYPE] <none / wrong_relation / wrong_type / schema_violation / hallucinated / unsupported>
 
