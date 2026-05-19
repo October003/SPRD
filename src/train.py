@@ -1,0 +1,791 @@
+import os
+import json
+import logging
+from typing import Dict, Optional
+
+import torch
+import torch.distributed as dist
+from transformers import (
+    AutoConfig, AutoModelForSeq2SeqLM, AutoModelForCausalLM,
+    AutoTokenizer, Seq2SeqTrainingArguments, TrainingArguments, set_seed,
+)
+from peft import LoraConfig, get_peft_model, TaskType
+
+from config import Config
+from data_loader import load_dataset, load_augmented, linearize_sample
+from model_utils import UIEDataCollator, UIETrainer, CausalLMDataCollator, CausalLMTrainer, ContrastiveTrainer, CODITrainer, SPRDTrainer
+from metrics import build_compute_metrics
+from utils import setup_logging
+
+logger = logging.getLogger(__name__)
+
+
+def is_main_process() -> bool:
+    return not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0
+
+
+def cleanup_distributed() -> None:
+    if dist.is_available() and dist.is_initialized():
+        dist.destroy_process_group()
+
+
+def get_token_prefix(mode: str, task_type: str) -> Dict[str, str]:
+    """Return input/output prefixes for different modes and task types."""
+    prefixes = {
+        "step_by_step": {
+            "predict": f"predict_{task_type}: ",
+            "explain": f"explain_{task_type}: ",
+        },
+        "revthink": {
+            "forward": f"forward_{task_type}: ",
+            "backward_text": f"backward_text_{task_type}: ",
+            "backward": f"backward_{task_type}: ",
+        },
+        "combined": {
+            "predict": f"predict_{task_type}: ",
+            "explain": f"explain_{task_type}: ",
+            "forward": f"forward_{task_type}: ",
+            "backward": f"backward_{task_type}: ",
+        },
+    }
+    return prefixes[mode]
+
+
+def _fill_none(values, fallback):
+    """Replace None or empty values in a list with corresponding fallback values."""
+    if values is None:
+        return fallback
+    return [v if v else f for v, f in zip(values, fallback)]
+
+
+def tokenize_step_by_step(examples, tokenizer, max_input_len, max_output_len):
+    """Tokenize for step-by-step mode: predict + explain tasks."""
+    inputs = examples["text"]
+    linearized = examples["linearized"]
+    task_types = examples["task_type"]
+
+    # Predict task
+    predict_inputs = [f"predict_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    model_inputs = tokenizer(predict_inputs, max_length=max_input_len, truncation=True, padding=False)
+
+    # Explain task
+    explain_inputs = [f"explain_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    expl_inputs = tokenizer(explain_inputs, max_length=max_input_len, truncation=True, padding=False)
+    model_inputs["expl_input_ids"] = expl_inputs["input_ids"]
+    model_inputs["expl_attention_mask"] = expl_inputs["attention_mask"]
+
+    # Labels: linearized output for predict
+    labels = tokenizer(linearized, max_length=max_output_len, truncation=True, padding=False)
+    model_inputs["labels"] = labels["input_ids"]
+
+    # Aux labels: rationale for explain (use forward_reasoning if available, else linearized)
+    rationales = _fill_none(examples.get("forward_reasoning"), linearized)
+    aux_labels = tokenizer(rationales, max_length=max_output_len, truncation=True, padding=False)
+    model_inputs["aux_labels"] = aux_labels["input_ids"]
+
+    model_inputs["task_type"] = task_types
+    return model_inputs
+
+
+def tokenize_revthink(examples, tokenizer, max_input_len, max_output_len):
+    """Tokenize for revthink mode: forward + backward_text + backward tasks."""
+    inputs = examples["text"]
+    linearized = examples["linearized"]
+    task_types = examples["task_type"]
+
+    # Forward task: text -> reasoning + extraction
+    forward_inputs = [f"forward_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    model_inputs = tokenizer(forward_inputs, max_length=max_input_len, truncation=True, padding=False)
+
+    forward_reasoning = _fill_none(examples.get("forward_reasoning"), linearized)
+    fr_labels = tokenizer(forward_reasoning, max_length=max_output_len, truncation=True, padding=False)
+    model_inputs["labels"] = fr_labels["input_ids"]
+
+    # Backward text task: extraction -> text
+    backward_texts = _fill_none(examples.get("backward_text"), [""] * len(inputs))
+    bq_inputs = [f"backward_text_{t}: {lin}" if bt else "" for lin, bt, t in zip(linearized, backward_texts, task_types)]
+    bq_enc = tokenizer(bq_inputs, max_length=max_input_len, truncation=True, padding=False)
+    model_inputs["bq_input_ids"] = bq_enc["input_ids"]
+    model_inputs["bq_attention_mask"] = bq_enc["attention_mask"]
+    bq_labels = tokenizer(backward_texts, max_length=max_output_len, truncation=True, padding=False)
+    model_inputs["bq_labels"] = bq_labels["input_ids"]
+
+    # Backward reasoning task: backward_text -> extraction
+    backward_preds = _fill_none(examples.get("backward_pred"), [""] * len(inputs))
+    br_inputs = [f"backward_{t}: {bt}" if bt else "" for bt, t in zip(backward_texts, task_types)]
+    br_enc = tokenizer(br_inputs, max_length=max_input_len, truncation=True, padding=False)
+    model_inputs["br_input_ids"] = br_enc["input_ids"]
+    model_inputs["br_attention_mask"] = br_enc["attention_mask"]
+    br_labels = tokenizer(backward_preds, max_length=max_output_len, truncation=True, padding=False)
+    model_inputs["br_labels"] = br_labels["input_ids"]
+
+    model_inputs["task_type"] = task_types
+    return model_inputs
+
+
+def tokenize_combined(examples, tokenizer, max_input_len, max_output_len, pipeline_re=False):
+    """Tokenize for combined mode: predict + explain + forward + backward tasks.
+
+    Args:
+        pipeline_re: If True, RE task uses pipeline mode (entities in input, only relations in output).
+    """
+    inputs = examples["text"]
+    linearized = examples["linearized"]
+    task_types = examples["task_type"]
+    all_entities = examples.get("entities", [None] * len(inputs))
+    all_relations = examples.get("relations", [None] * len(inputs))
+
+    # Predict task - for RE in pipeline mode, include gold entities in input
+    if pipeline_re:
+        predict_inputs = []
+        pipeline_labels = []
+        for inp, t, ents, rels, lin in zip(inputs, task_types, all_entities, all_relations, linearized):
+            if t == "re" and ents:
+                # Pipeline RE: input includes entities, output only relations
+                entity_str = " ".join([f"[E] {e['text']} [T] {e['label']}" for e in ents])
+                predict_inputs.append(f"predict_re: {inp} [SEP] {entity_str}")
+                # Output only relations
+                if rels:
+                    rel_str = " ".join([f"[H] {r['head']} [T] {r['head_type']} [R] {r['label']} [O] {r['tail']} [T] {r['tail_type']}" for r in rels])
+                    pipeline_labels.append(rel_str)
+                else:
+                    pipeline_labels.append(lin)
+            else:
+                predict_inputs.append(f"predict_{t}: {inp}")
+                pipeline_labels.append(lin)
+        model_inputs = tokenizer(predict_inputs, max_length=max_input_len, truncation=True, padding=False)
+        labels = tokenizer(pipeline_labels, max_length=max_output_len, truncation=True, padding=False)
+    else:
+        predict_inputs = [f"predict_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+        model_inputs = tokenizer(predict_inputs, max_length=max_input_len, truncation=True, padding=False)
+        labels = tokenizer(linearized, max_length=max_output_len, truncation=True, padding=False)
+    model_inputs["labels"] = labels["input_ids"]
+
+    # Explain task
+    explain_inputs = [f"explain_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    expl_enc = tokenizer(explain_inputs, max_length=max_input_len, truncation=True, padding=False)
+    model_inputs["expl_input_ids"] = expl_enc["input_ids"]
+    model_inputs["expl_attention_mask"] = expl_enc["attention_mask"]
+    rationales = _fill_none(examples.get("forward_reasoning"), linearized)
+    aux_labels = tokenizer(rationales, max_length=max_output_len, truncation=True, padding=False)
+    model_inputs["aux_labels"] = aux_labels["input_ids"]
+
+    # Forward reasoning task
+    forward_reasoning = _fill_none(examples.get("forward_reasoning"), linearized)
+    fr_inputs = [f"forward_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    fr_enc = tokenizer(fr_inputs, max_length=max_input_len, truncation=True, padding=False)
+    model_inputs["fr_input_ids"] = fr_enc["input_ids"]
+    model_inputs["fr_attention_mask"] = fr_enc["attention_mask"]
+    fr_labels = tokenizer(forward_reasoning, max_length=max_output_len, truncation=True, padding=False)
+    model_inputs["fr_labels"] = fr_labels["input_ids"]
+
+    # Backward reasoning task
+    backward_texts = _fill_none(examples.get("backward_text"), [""] * len(inputs))
+    backward_preds = _fill_none(examples.get("backward_pred"), [""] * len(inputs))
+    br_inputs = [f"backward_{t}: {bt}" if bt else "" for bt, t in zip(backward_texts, task_types)]
+    br_enc = tokenizer(br_inputs, max_length=max_input_len, truncation=True, padding=False)
+    model_inputs["br_input_ids"] = br_enc["input_ids"]
+    model_inputs["br_attention_mask"] = br_enc["attention_mask"]
+    br_labels = tokenizer(backward_preds, max_length=max_output_len, truncation=True, padding=False)
+    model_inputs["br_labels"] = br_labels["input_ids"]
+
+    model_inputs["task_type"] = task_types
+    return model_inputs
+
+
+def get_tokenize_fn(mode: str):
+    fns = {
+        "step_by_step": tokenize_step_by_step,
+        "revthink": tokenize_revthink,
+        "combined": tokenize_combined,
+    }
+    return fns[mode]
+
+
+def _causal_tokenize_pair(tokenizer, inputs, outputs, max_input_len, max_output_len):
+    """Tokenize input-output pairs for CausalLM with proper label masking.
+
+    For each sample: concatenate [input_ids + output_ids + eos], mask input part in labels with -100.
+    Returns dict with input_ids, attention_mask, labels.
+    """
+    input_enc = tokenizer(inputs, max_length=max_input_len, truncation=True, padding=False)
+    output_enc = tokenizer(outputs, max_length=max_output_len, truncation=True, padding=False)
+
+    all_input_ids = []
+    all_attention_mask = []
+    all_labels = []
+
+    eos_token_id = tokenizer.eos_token_id
+    if eos_token_id is None:
+        eos_token_id = tokenizer.pad_token_id
+
+    for i in range(len(inputs)):
+        inp_ids = input_enc["input_ids"][i]
+        out_ids = output_enc["input_ids"][i]
+
+        # Append eos to output
+        if eos_token_id is not None and (not out_ids or out_ids[-1] != eos_token_id):
+            out_ids = out_ids + [eos_token_id]
+
+        input_len = len(inp_ids)
+        combined_ids = inp_ids + out_ids
+
+        # Labels: -100 for input part, output_ids for output part
+        labels = [-100] * input_len + out_ids
+
+        all_input_ids.append(combined_ids)
+        all_attention_mask.append([1] * len(combined_ids))
+        all_labels.append(labels)
+
+    return {
+        "input_ids": all_input_ids,
+        "attention_mask": all_attention_mask,
+        "labels": all_labels,
+    }
+
+
+def _apply_chat_template(tokenizer, texts, has_chat_template=True):
+    """Apply chat template if available, otherwise return plain text."""
+    if not has_chat_template:
+        return texts
+    results = []
+    for text in texts:
+        messages = [{"role": "user", "content": text}]
+        try:
+            formatted = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            results.append(formatted)
+        except Exception:
+            results.append(text)
+    return results
+
+
+def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len, pipeline_re=False, has_chat_template=True, codi_enabled=False, codi_num_thoughts=6):
+    """Tokenize for CausalLM combined mode: predict + explain + forward + backward tasks."""
+    inputs = examples["text"]
+    linearized = examples["linearized"]
+    task_types = examples["task_type"]
+    all_entities = examples.get("entities", [None] * len(inputs))
+    all_relations = examples.get("relations", [None] * len(inputs))
+
+    # Predict task
+    if pipeline_re:
+        predict_texts = []
+        pipeline_labels = []
+        for inp, t, ents, rels, lin in zip(inputs, task_types, all_entities, all_relations, linearized):
+            if t == "re" and ents:
+                entity_str = " ".join([f"[E] {e['text']} [T] {e['label']}" for e in ents])
+                predict_texts.append(f"predict_re: {inp} [SEP] {entity_str}")
+                if rels:
+                    rel_str = " ".join([f"[H] {r['head']} [T] {r['head_type']} [R] {r['label']} [O] {r['tail']} [T] {r['tail_type']}" for r in rels])
+                    pipeline_labels.append(rel_str)
+                else:
+                    pipeline_labels.append(lin)
+            else:
+                predict_texts.append(f"predict_{t}: {inp}")
+                pipeline_labels.append(lin)
+    else:
+        predict_texts = [f"predict_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+        pipeline_labels = list(linearized)
+
+    predict_texts = _apply_chat_template(tokenizer, predict_texts, has_chat_template)
+    pred_enc = _causal_tokenize_pair(tokenizer, predict_texts, pipeline_labels, max_input_len, max_output_len)
+
+    model_inputs = {
+        "input_ids": pred_enc["input_ids"],
+        "attention_mask": pred_enc["attention_mask"],
+        "labels": pred_enc["labels"],
+    }
+
+    # Explain task
+    explain_texts = [f"explain_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    explain_texts = _apply_chat_template(tokenizer, explain_texts, has_chat_template)
+    rationales = _fill_none(examples.get("forward_reasoning"), linearized)
+    expl_enc = _causal_tokenize_pair(tokenizer, explain_texts, rationales, max_input_len, max_output_len)
+    model_inputs["expl_input_ids"] = expl_enc["input_ids"]
+    model_inputs["expl_attention_mask"] = expl_enc["attention_mask"]
+    model_inputs["expl_labels"] = expl_enc["labels"]
+
+    # Forward reasoning task
+    forward_texts = [f"forward_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    forward_texts = _apply_chat_template(tokenizer, forward_texts, has_chat_template)
+    forward_reasoning = _fill_none(examples.get("forward_reasoning"), linearized)
+    fr_enc = _causal_tokenize_pair(tokenizer, forward_texts, forward_reasoning, max_input_len, max_output_len)
+    model_inputs["fr_input_ids"] = fr_enc["input_ids"]
+    model_inputs["fr_attention_mask"] = fr_enc["attention_mask"]
+    model_inputs["fr_labels"] = fr_enc["labels"]
+
+    # Backward reasoning task
+    backward_texts = _fill_none(examples.get("backward_text"), [""] * len(inputs))
+    backward_preds = _fill_none(examples.get("backward_pred"), [""] * len(inputs))
+    br_texts = [f"backward_{t}: {bt}" if bt else "" for bt, t in zip(backward_texts, task_types)]
+    br_texts = _apply_chat_template(tokenizer, br_texts, has_chat_template)
+    br_enc = _causal_tokenize_pair(tokenizer, br_texts, backward_preds, max_input_len, max_output_len)
+    model_inputs["br_input_ids"] = br_enc["input_ids"]
+    model_inputs["br_attention_mask"] = br_enc["attention_mask"]
+    model_inputs["br_labels"] = br_enc["labels"]
+
+    # Contrastive learning: positive samples (forward_reasoning -> linearized)
+    forward_reasonings = _fill_none(examples.get("forward_reasoning"), [""] * len(inputs))
+    has_contrastive = any(fr for fr in forward_reasonings)
+    if has_contrastive:
+        cl_pos_texts = [f"contrastive: {inp}" for inp in inputs]
+        cl_pos_texts = _apply_chat_template(tokenizer, cl_pos_texts, has_chat_template)
+        cl_pos_enc = _causal_tokenize_pair(tokenizer, cl_pos_texts, forward_reasonings, max_input_len, max_output_len)
+        model_inputs["cl_pos_input_ids"] = cl_pos_enc["input_ids"]
+        model_inputs["cl_pos_attention_mask"] = cl_pos_enc["attention_mask"]
+        model_inputs["cl_pos_labels"] = cl_pos_enc["labels"]
+
+        # Negative samples will be generated dynamically during training (self-adversarial)
+        # Store original inputs for negative generation
+        model_inputs["cl_neg_input_ids"] = pred_enc["input_ids"]
+        model_inputs["cl_neg_attention_mask"] = pred_enc["attention_mask"]
+        model_inputs["cl_neg_labels"] = pred_enc["labels"]
+
+    # CODI: Student 任务 (隐空间推理)
+    # 输入: "predict_{t}: {text} <bot> <ct> <ct> ... <ct> <eot>"
+    # 输出: linearized (与 predict 任务相同)
+    if codi_enabled:
+        ct_token = " <ct>" * codi_num_thoughts
+        codi_student_texts = []
+        for inp, t, ents in zip(inputs, task_types, all_entities):
+            if t == "re" and pipeline_re and ents:
+                entity_str = " ".join([f"[E] {e['text']} [T] {e['label']}" for e in ents])
+                codi_student_texts.append(f"predict_re: {inp} [SEP] {entity_str} <bot>{ct_token} <eot>")
+            else:
+                codi_student_texts.append(f"predict_{t}: {inp} <bot>{ct_token} <eot>")
+        codi_student_texts = _apply_chat_template(tokenizer, codi_student_texts, has_chat_template)
+        codi_enc = _causal_tokenize_pair(tokenizer, codi_student_texts, pipeline_labels, max_input_len, max_output_len)
+        model_inputs["codi_student_input_ids"] = codi_enc["input_ids"]
+        model_inputs["codi_student_attention_mask"] = codi_enc["attention_mask"]
+        model_inputs["codi_student_labels"] = codi_enc["labels"]
+
+    model_inputs["task_type"] = task_types
+    return model_inputs
+
+
+def main():
+    cfg = Config.from_args()
+    set_seed(cfg.seed)
+    setup_logging(cfg.output_dir)
+    logger.info(f"Config: {cfg}")
+    logger.info(f"Detected model_type: {cfg.model_type}")
+
+    is_causal = cfg.model_type == "causal"
+
+    # Load tokenizer and model
+    logger.info(f"Loading model: {cfg.model_name}")
+    config = AutoConfig.from_pretrained(cfg.model_name)
+    tokenizer = AutoTokenizer.from_pretrained(cfg.model_name, use_fast=False)
+
+    # Ensure pad_token exists for CausalLM
+    if is_causal and tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    if is_causal:
+        model = AutoModelForCausalLM.from_pretrained(cfg.model_name, config=config)
+    else:
+        model = AutoModelForSeq2SeqLM.from_pretrained(cfg.model_name, config=config)
+
+    # Add CODI special tokens before LoRA
+    if cfg.codi_enabled and is_causal:
+        special_tokens = {"additional_special_tokens": ["<bot>", "<eot>", "<ct>"]}
+        tokenizer.add_special_tokens(special_tokens)
+        model.resize_token_embeddings(len(tokenizer))
+        logger.info(f"Added CODI special tokens: <bot>, <eot>, <ct>. Vocab size: {len(tokenizer)}")
+
+    # Detect if tokenizer has chat template (for CausalLM instruct models)
+    has_chat_template = False
+    if is_causal:
+        try:
+            tokenizer.apply_chat_template([{"role": "user", "content": "test"}], tokenize=False)
+            has_chat_template = True
+            logger.info("Using chat template for instruct model")
+        except Exception:
+            logger.info("No chat template found, using plain text format")
+
+    # Apply LoRA if configured
+    if cfg.use_lora:
+        logger.info("Applying LoRA")
+        lora_targets = [target.strip() for target in cfg.lora_target_modules.split(",") if target.strip()]
+        task_type = TaskType.CAUSAL_LM if is_causal else TaskType.SEQ_2_SEQ_LM
+        lora_config = LoraConfig(
+            r=cfg.lora_r,
+            lora_alpha=cfg.lora_alpha,
+            target_modules=lora_targets,
+            lora_dropout=cfg.lora_dropout,
+            bias="none",
+            task_type=task_type,
+        )
+        model = get_peft_model(model, lora_config)
+        model.print_trainable_parameters()
+
+    # Disable use_cache for gradient checkpointing compatibility
+    if cfg.gradient_checkpointing and hasattr(model.config, "use_cache"):
+        model.config.use_cache = False
+
+    # Note: gradient_checkpointing is handled by TrainingArguments in the Trainer
+    # Do NOT call model.gradient_checkpointing_enable() manually before Trainer init
+    # as it causes DDP parameter state mismatch across ranks
+
+    # Load dataset
+    logger.info(f"Loading dataset from {cfg.dataset_dir}")
+    dataset = load_dataset(cfg.dataset_dir, pipeline_re=cfg.pipeline_re)
+
+    split_limits = {
+        "train": cfg.max_train_samples,
+        "val": cfg.max_eval_samples,
+        "test": cfg.max_test_samples,
+    }
+    for split, limit in split_limits.items():
+        if split in dataset and limit is not None:
+            dataset[split] = dataset[split].select(range(min(limit, len(dataset[split]))))
+
+    # Load augmented data if available
+    if cfg.augmented_path and os.path.exists(cfg.augmented_path):
+        logger.info(f"Loading augmented data from {cfg.augmented_path}")
+        augmented = load_augmented(cfg.augmented_path)
+
+        # Separate consistent, inconsistent, and hard negatives
+        # Hard negatives are excluded from training: their entities are correct (gold)
+        # but their forward_reasoning is intentionally wrong (explains why wrong annotation is wrong).
+        # Including them would: (1) duplicate predict signal, (2) corrupt explain/forward tasks.
+        # Self-adversarial contrastive learning generates its own negatives dynamically.
+        consistent = [s for s in augmented if s.get("is_consistent", True) and not s.get("is_hard_negative", False)]
+        hard_negatives = [s for s in augmented if s.get("is_hard_negative", False)]
+
+        # Quality masking: filter augmented samples with poor evidence
+        MIN_EVIDENCE_LEN = 20
+        quality_consistent = []
+        skipped_quality = 0
+        for s in consistent:
+            fwd = s.get("forward_reasoning", "")
+            if len(fwd.strip()) < MIN_EVIDENCE_LEN:
+                skipped_quality += 1
+                continue
+            quality_consistent.append(s)
+        consistent = quality_consistent
+        if skipped_quality:
+            logger.info(f"Quality masking: skipped {skipped_quality} samples with evidence < {MIN_EVIDENCE_LEN} chars")
+        logger.info(f"Consistent: {len(consistent)}, Hard negatives: {len(hard_negatives)} (excluded from training)")
+
+        # Regenerate linearized for all augmented samples
+        for s in augmented:
+            s["linearized"] = linearize_sample(s, pipeline=cfg.pipeline_re)
+            if "task_type" not in s:
+                s["task_type"] = "ner" if not s.get("relations") else "re"
+
+        # Build lookup for consistent augmented samples
+        aug_by_text = {s["text"]: s for s in consistent}
+
+        # Generate simple structured evidence from gold labels
+        def _simple_evidence_ner(sample):
+            parts = []
+            for e in sample.get("entities", []):
+                parts.append(f"[ENTITY] {e['text']}\n[TYPE] {e['label']}\n[EVIDENCE] {e['text']}\n[TRIGGER] {e['text']}\n[ROLE] entity\n[SCHEMA] {e['label']} type entity")
+            return "\n\n".join(parts)
+
+        def _simple_evidence_re(sample):
+            parts = []
+            for r in sample.get("relations", []):
+                parts.append(f"[HEAD] {r['head']} ([TYPE] {r['head_type']})\n[RELATION] {r['label']}\n[TAIL] {r['tail']} ([TYPE] {r['tail_type']})\n[EVIDENCE] {r['head']} ... {r['tail']}\n[TRIGGER] {r['label']}\n[HEAD_ROLE] subject\n[TAIL_ROLE] object\n[SCHEMA] {r['label']} relation")
+            return "\n\n".join(parts)
+
+        # Strategy: ALL original samples → prediction task + basic distillation
+        # Consistent augmented → rich distillation signal
+        # Hard negatives → excluded (self-adversarial generates negatives dynamically)
+        from datasets import Dataset
+        import random
+
+        original_list = [s for s in dataset["train"]]
+        merged = []
+        replaced = 0
+
+        for s in original_list:
+            if s["text"] in aug_by_text:
+                # Keep original annotations, only merge auxiliary signals from augmented
+                aug = aug_by_text[s["text"]]
+                s["forward_reasoning"] = aug.get("forward_reasoning", "")
+                s["backward_text"] = aug.get("backward_text", "")
+                s["backward_pred"] = aug.get("backward_pred", "")
+                merged.append(s)
+                replaced += 1
+            else:
+                # Generate simple structured evidence from gold labels
+                task_type = "ner" if not s.get("relations") else "re"
+                s.setdefault("forward_reasoning", _simple_evidence_re(s) if task_type == "re" else _simple_evidence_ner(s))
+                s.setdefault("backward_text", "")
+                s.setdefault("backward_pred", linearize_sample(s, pipeline=cfg.pipeline_re))
+                merged.append(s)
+
+        dataset["train"] = Dataset.from_list(merged)
+        logger.info(f"Final train set: {len(merged)} ({replaced} augmented + {len(merged) - replaced} original)")
+
+    # Tokenize
+    logger.info("Tokenizing datasets")
+    original_cols = list(dataset["train"].column_names)
+
+    # For pipeline RE, ensure entities column is preserved
+    if cfg.pipeline_re and "entities" not in dataset["train"].column_names:
+        logger.warning("Pipeline RE enabled but no entities column found, disabling pipeline_re")
+        cfg.pipeline_re = False
+
+    if is_causal:
+        # CausalLM tokenization
+        tokenized = dataset.map(
+            lambda examples: tokenize_causal_combined(
+                examples, tokenizer, cfg.max_input_length, cfg.max_output_length,
+                pipeline_re=cfg.pipeline_re, has_chat_template=has_chat_template,
+                codi_enabled=cfg.codi_enabled, codi_num_thoughts=cfg.codi_num_thoughts,
+            ),
+            batched=True,
+            desc="Tokenizing (CausalLM)",
+        )
+    else:
+        tokenize_fn = get_tokenize_fn(cfg.mode)
+        tokenized = dataset.map(
+            lambda examples: tokenize_fn(examples, tokenizer, cfg.max_input_length, cfg.max_output_length, pipeline_re=cfg.pipeline_re) if cfg.mode == "combined" else tokenize_fn(examples, tokenizer, cfg.max_input_length, cfg.max_output_length),
+            batched=True,
+            desc="Tokenizing",
+        )
+
+    # Remove original columns that are no longer needed
+    for split in tokenized:
+        cols_to_drop = [c for c in original_cols if c in tokenized[split].column_names]
+        if cols_to_drop:
+            tokenized[split] = tokenized[split].remove_columns(cols_to_drop)
+
+    # Determine task type for metrics
+    sample_task = "mixed"  # Always use mixed mode since we have both NER and RE samples
+
+    # Training arguments
+    if is_causal:
+        # DeepSpeed config for multi-GPU CausalLM training
+        ds_config = None
+        ds_config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "configs", "ds_zero2.json")
+        if os.path.exists(ds_config_path):
+            ds_config = ds_config_path
+
+        training_args = TrainingArguments(
+            output_dir=cfg.output_dir,
+            num_train_epochs=cfg.num_epochs,
+            per_device_train_batch_size=cfg.per_device_train_batch_size,
+            per_device_eval_batch_size=cfg.per_device_eval_batch_size,
+            gradient_accumulation_steps=cfg.gradient_accumulation_steps,
+            learning_rate=cfg.learning_rate,
+            weight_decay=cfg.weight_decay,
+            warmup_ratio=cfg.warmup_ratio,
+            fp16=cfg.fp16 and torch.cuda.is_available(),
+            bf16=cfg.bf16 and torch.cuda.is_available(),
+            gradient_checkpointing=cfg.gradient_checkpointing,
+            gradient_checkpointing_kwargs={"use_reentrant": False},
+            dataloader_num_workers=cfg.dataloader_num_workers,
+            ddp_find_unused_parameters=cfg.ddp_find_unused_parameters,
+            max_grad_norm=1.0,
+            eval_strategy=cfg.eval_strategy,
+            eval_steps=cfg.eval_steps,
+            save_strategy="steps",
+            save_steps=cfg.save_steps,
+            save_total_limit=cfg.save_total_limit,
+            load_best_model_at_end=cfg.eval_strategy != "no",
+            metric_for_best_model="eval_ner_f1",
+            greater_is_better=True,
+            logging_dir=os.path.join(cfg.output_dir, "logs"),
+            logging_steps=cfg.logging_steps,
+            report_to="none",
+            remove_unused_columns=False,
+            seed=cfg.seed,
+            deepspeed=ds_config,
+        )
+    else:
+        training_args = Seq2SeqTrainingArguments(
+            output_dir=cfg.output_dir,
+            num_train_epochs=cfg.num_epochs,
+            per_device_train_batch_size=cfg.per_device_train_batch_size,
+            per_device_eval_batch_size=cfg.per_device_eval_batch_size,
+            gradient_accumulation_steps=cfg.gradient_accumulation_steps,
+            learning_rate=cfg.learning_rate,
+            weight_decay=cfg.weight_decay,
+            warmup_ratio=cfg.warmup_ratio,
+            fp16=cfg.fp16 and torch.cuda.is_available(),
+            bf16=cfg.bf16 and torch.cuda.is_available(),
+            gradient_checkpointing=cfg.gradient_checkpointing,
+            dataloader_num_workers=cfg.dataloader_num_workers,
+            ddp_find_unused_parameters=cfg.ddp_find_unused_parameters,
+            max_grad_norm=1.0,
+            eval_strategy=cfg.eval_strategy,
+            eval_steps=cfg.eval_steps,
+            save_strategy="steps",
+            save_steps=cfg.save_steps,
+            save_total_limit=cfg.save_total_limit,
+            load_best_model_at_end=cfg.eval_strategy != "no",
+            metric_for_best_model="eval_ner_f1",
+            greater_is_better=True,
+            predict_with_generate=True,
+            generation_max_length=cfg.max_output_length,
+            logging_dir=os.path.join(cfg.output_dir, "logs"),
+            logging_steps=cfg.logging_steps,
+            report_to="none",
+            remove_unused_columns=False,
+            seed=cfg.seed,
+        )
+
+    # Data collator
+    if is_causal:
+        data_collator = CausalLMDataCollator(
+            tokenizer=tokenizer,
+            mode="combined",
+            max_length=cfg.max_input_length + cfg.max_output_length,
+        )
+    else:
+        data_collator = UIEDataCollator(
+            mode=cfg.mode,
+            tokenizer=tokenizer,
+            padding="longest",
+        )
+
+    # Compute metrics
+    # Get task types for validation set for mixed mode evaluation
+    val_task_types = None
+    if sample_task == "mixed" and "val" in dataset:
+        val_task_types = dataset["val"]["task_type"]
+    compute_metrics = build_compute_metrics(tokenizer, sample_task, task_types=val_task_types)
+
+    # Trainer
+    if is_causal:
+        if getattr(cfg, 'sprd_enabled', False):
+            trainer = SPRDTrainer(
+                contrastive_enabled=cfg.contrastive_enabled,
+                contrastive_lambda=cfg.contrastive_lambda,
+                contrastive_margin=cfg.contrastive_margin,
+                contrastive_temperature=cfg.contrastive_temperature,
+                contrastive_sample_interval=cfg.contrastive_sample_interval,
+                ner_alpha=getattr(cfg, 'ner_alpha', 0.85),
+                ner_beta=getattr(cfg, 'ner_beta', 0.10),
+                ner_gamma=getattr(cfg, 'ner_gamma', 0.05),
+                re_alpha=getattr(cfg, 're_alpha', 0.60),
+                re_beta=getattr(cfg, 're_beta', 0.20),
+                re_gamma=getattr(cfg, 're_gamma', 0.10),
+                mode="combined",
+                alpha=cfg.alpha,
+                beta=cfg.beta,
+                gamma=cfg.gamma,
+                model=model,
+                args=training_args,
+                train_dataset=tokenized["train"],
+                eval_dataset=tokenized.get("val", tokenized.get("test")),
+                data_collator=data_collator,
+                processing_class=tokenizer,
+                compute_metrics=compute_metrics,
+            )
+            trainer.setup_task_types(tokenized["train"])
+        elif cfg.codi_enabled:
+            trainer = CODITrainer(
+                codi_enabled=cfg.codi_enabled,
+                codi_num_thoughts=cfg.codi_num_thoughts,
+                codi_lambda=cfg.codi_lambda,
+                codi_teacher_weight=cfg.codi_teacher_weight,
+                codi_student_weight=cfg.codi_student_weight,
+                contrastive_enabled=cfg.contrastive_enabled,
+                contrastive_lambda=cfg.contrastive_lambda,
+                contrastive_margin=cfg.contrastive_margin,
+                contrastive_temperature=cfg.contrastive_temperature,
+                contrastive_sample_interval=cfg.contrastive_sample_interval,
+                mode="combined",
+                alpha=cfg.alpha,
+                beta=cfg.beta,
+                gamma=cfg.gamma,
+                model=model,
+                args=training_args,
+                train_dataset=tokenized["train"],
+                eval_dataset=tokenized.get("val", tokenized.get("test")),
+                data_collator=data_collator,
+                processing_class=tokenizer,
+                compute_metrics=compute_metrics,
+            )
+        elif cfg.contrastive_enabled:
+            trainer = ContrastiveTrainer(
+                contrastive_enabled=cfg.contrastive_enabled,
+                contrastive_lambda=cfg.contrastive_lambda,
+                contrastive_margin=cfg.contrastive_margin,
+                contrastive_temperature=cfg.contrastive_temperature,
+                contrastive_sample_interval=cfg.contrastive_sample_interval,
+                mode="combined",
+                alpha=cfg.alpha,
+                beta=cfg.beta,
+                gamma=cfg.gamma,
+                model=model,
+                args=training_args,
+                train_dataset=tokenized["train"],
+                eval_dataset=tokenized.get("val", tokenized.get("test")),
+                data_collator=data_collator,
+                processing_class=tokenizer,
+                compute_metrics=compute_metrics,
+            )
+        else:
+            trainer = CausalLMTrainer(
+                mode="combined",
+                alpha=cfg.alpha,
+                beta=cfg.beta,
+                gamma=cfg.gamma,
+                model=model,
+                args=training_args,
+                train_dataset=tokenized["train"],
+                eval_dataset=tokenized.get("val", tokenized.get("test")),
+                data_collator=data_collator,
+                processing_class=tokenizer,
+                compute_metrics=compute_metrics,
+            )
+    else:
+        trainer = UIETrainer(
+            mode=cfg.mode,
+            alpha=cfg.alpha,
+            beta=cfg.beta,
+            gamma=cfg.gamma,
+            model=model,
+            args=training_args,
+            train_dataset=tokenized["train"],
+            eval_dataset=tokenized.get("val", tokenized.get("test")),
+            data_collator=data_collator,
+            processing_class=tokenizer,
+            compute_metrics=compute_metrics,
+        )
+
+    # Train
+    logger.info("Starting training")
+    trainer.train()
+
+    if is_main_process():
+        # Save
+        logger.info(f"Saving model to {cfg.output_dir}")
+        save_path = os.path.join(cfg.output_dir, "final")
+        if is_causal and cfg.use_lora:
+            # For CausalLM + LoRA, merge adapter weights with base model for easy evaluation
+            logger.info("Merging LoRA weights with base model")
+            # Unwrap from DeepSpeed/DDP if needed
+            raw_model = trainer.model
+            while hasattr(raw_model, "module"):
+                raw_model = raw_model.module
+            merged_model = raw_model.merge_and_unload()
+            merged_model.save_pretrained(save_path)
+        else:
+            trainer.save_model(save_path)
+        tokenizer.save_pretrained(save_path)
+
+    if dist.is_available() and dist.is_initialized():
+        dist.barrier()
+        if is_main_process() and "test" in tokenized:
+            logger.info("Skipping final evaluation under distributed training; run src/evaluate.py separately on the saved model")
+    else:
+        # Final evaluation
+        if "test" in tokenized:
+            logger.info("Running final evaluation on test set")
+            results = trainer.evaluate(tokenized["test"])
+            logger.info(f"Test results: {results}")
+            with open(os.path.join(cfg.output_dir, "test_results.json"), "w") as f:
+                json.dump(results, f, indent=2)
+
+    cleanup_distributed()
+
+
+if __name__ == "__main__":
+    main()

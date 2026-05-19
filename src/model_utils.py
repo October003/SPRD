@@ -1,0 +1,1270 @@
+import copy
+import gc
+import logging
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from typing import Any, Dict, List, Optional, Union
+from transformers import DataCollatorForSeq2Seq, Seq2SeqTrainer, Trainer
+
+logger = logging.getLogger(__name__)
+
+
+class QualityScorer:
+    """IE-specific quality scorer for SPRD framework.
+
+    Scores rationale quality based on:
+    1. Entity coverage in rationale
+    2. Relation coverage in rationale
+    3. Schema validity of mentioned relations
+    4. Length appropriateness
+    """
+
+    # 默认 schema（当前数据集），可通过构造函数覆盖
+    DEFAULT_RELATION_CONSTRAINTS = {
+        "CON": {"head": ["VAR", "GENE"], "tail": ["CROP", "GENE", "CHR"]},
+        "USE": {"head": ["VAR", "CROP"], "tail": ["BM"]},
+        "HAS": {"head": ["VAR", "CROP"], "tail": ["TRT", "ABS"]},
+        "AFF": {"head": ["ABS", "GENE", "QTL", "BIS"], "tail": ["TRT"]},
+        "OCI": {"head": ["TRT", "ABS"], "tail": ["GST"]},
+        "LOI": {"head": ["MRK", "QTL", "GENE"], "tail": ["CHR", "QTL"]},
+    }
+
+    def __init__(self, relation_constraints: dict = None):
+        self.relation_constraints = relation_constraints or self.DEFAULT_RELATION_CONSTRAINTS
+
+    def score(self, rationale: str, entities: List[Dict] = None, relations: List[Dict] = None) -> float:
+        """Compute rationale quality score (0-1)."""
+        scores = []
+        rationale_lower = rationale.lower()
+
+        if entities:
+            covered = sum(1 for e in entities if e['text'].lower() in rationale_lower)
+            scores.append(covered / len(entities))
+
+        if relations:
+            covered = sum(1 for r in relations
+                          if r['head'].lower() in rationale_lower
+                          and r['tail'].lower() in rationale_lower)
+            scores.append(covered / len(relations))
+
+            # Schema validity bonus
+            schema_valid = sum(
+                1 for r in relations
+                if self._check_schema(r.get('head_type', ''), r.get('label', ''), r.get('tail_type', ''))
+            )
+            scores.append(schema_valid / len(relations))
+
+        len_score = min(len(rationale) / 50, 1.0) * (1.0 if len(rationale) < 500 else 0.8)
+        scores.append(len_score)
+
+        return sum(scores) / len(scores) if scores else 0.5
+
+    def _check_schema(self, head_type: str, relation: str, tail_type: str) -> bool:
+        if relation not in self.relation_constraints:
+            return False
+        rc = self.relation_constraints[relation]
+        valid_heads = rc.get("head", []) if isinstance(rc, dict) else rc[0]
+        valid_tails = rc.get("tail", []) if isinstance(rc, dict) else rc[1]
+        return head_type in valid_heads and tail_type in valid_tails
+
+
+def compute_contrastive_loss(pos_loss, neg_losses, quality_scores=None, margin=0.5, beta=0.5):
+    """SPRD pairwise ranking contrastive loss.
+
+    More stable than QCRD MinMax for IE tasks.
+    Uses pairwise ranking: score(text, correct) > score(text, wrong) + margin
+
+    Args:
+        pos_loss: positive sample loss (scalar)
+        neg_losses: negative sample losses ([num_neg] or scalar)
+        quality_scores: negative quality scores for weighting
+        margin: ranking margin
+        beta: negative sample weight
+    """
+    pos_term = pos_loss
+
+    if neg_losses.dim() == 0:
+        neg_losses = neg_losses.unsqueeze(0)
+
+    if quality_scores is not None and len(quality_scores) > 0:
+        # Quality-weighted: harder negatives (lower quality) get more weight
+        weights = (1.0 - quality_scores)
+        weights = weights / (weights.sum() + 1e-8)
+        neg_term = (neg_losses * weights).sum()
+    else:
+        neg_term = neg_losses.mean()
+
+    # Pairwise ranking loss: push neg_loss above pos_loss by margin
+    cl = torch.clamp(pos_term - neg_term + margin, min=0)
+    return cl
+
+
+def compute_re_contrastive_loss(
+    model, tokenizer, inputs, task_types,
+    positive_texts, negative_texts,
+    margin=0.5, temperature=1.0,
+):
+    """RE-focused contrastive loss using pre-computed hard negatives.
+
+    This is an alternative to the self-adversarial approach used in SPRDTrainer.
+    Can be used when pre-computed schema-valid hard negatives are available.
+
+    L = max(0, margin - s_pos + s_neg)
+    """
+    device = next(model.parameters()).device
+
+    # Filter to RE samples only
+    re_indices = [i for i, t in enumerate(task_types) if t == "re"]
+    if not re_indices:
+        return torch.tensor(0.0, device=device)
+
+    # Compute scores for positive and negative samples
+    pos_scores = []
+    neg_scores = []
+
+    for idx in re_indices:
+        if idx < len(positive_texts) and positive_texts[idx]:
+            pos_enc = tokenizer(
+                positive_texts[idx], return_tensors="pt",
+                max_length=256, truncation=True, padding=True,
+            ).to(device)
+            with torch.no_grad():
+                pos_out = model(**pos_enc)
+                pos_scores.append(-pos_out.loss)
+
+        if idx < len(negative_texts) and negative_texts[idx]:
+            neg_enc = tokenizer(
+                negative_texts[idx], return_tensors="pt",
+                max_length=256, truncation=True, padding=True,
+            ).to(device)
+            with torch.no_grad():
+                neg_out = model(**neg_enc)
+                neg_scores.append(-neg_out.loss)
+
+    if not pos_scores or not neg_scores:
+        return torch.tensor(0.0, device=device)
+
+    pos_mean = torch.stack(pos_scores).mean()
+    neg_mean = torch.stack(neg_scores).mean()
+
+    # Pairwise ranking loss
+    return torch.clamp(margin - pos_mean + neg_mean, min=0)
+
+
+class CausalLMDataCollator:
+    """Data collator for CausalLM models with multi-task support."""
+
+    def __init__(self, tokenizer, mode: str = "combined", max_length: int = 2048):
+        self.tokenizer = tokenizer
+        self.mode = mode
+        self.max_length = max_length
+
+    def __call__(self, features, return_tensors=None):
+        if self.mode == "combined":
+            return self._collate_combined(features)
+        return self._collate_single(features)
+
+    def _collate_single(self, features):
+        # Manual padding for CausalLM: labels have variable lengths due to input masking
+        pad_token_id = self.tokenizer.pad_token_id or 0
+
+        # Find max length for each field in this batch
+        keys = features[0].keys()
+        max_lens = {}
+        for key in keys:
+            max_lens[key] = max(len(f[key]) for f in features)
+            if self.max_length:
+                max_lens[key] = min(max_lens[key], self.max_length)
+
+        batch = {}
+        for key in keys:
+            pad_value = -100 if key == "labels" else (pad_token_id if key == "input_ids" else 0)
+            padded = []
+            for f in features:
+                seq = f[key][:max_lens[key]]
+                if len(seq) < max_lens[key]:
+                    seq = seq + [pad_value] * (max_lens[key] - len(seq))
+                padded.append(seq)
+            batch[key] = torch.tensor(padded, dtype=torch.long)
+        return batch
+
+    def _collate_combined(self, features):
+        result = {}
+        # Preserve task_type for task-specific loss weighting (not passed to model)
+        if "task_type" in features[0]:
+            result["task_type"] = [f["task_type"] for f in features]
+        # pred group - exclude all auxiliary task fields
+        pred_features = []
+        for f in features:
+            pf = {k: v for k, v in f.items() if not k.startswith(("expl_", "fr_", "br_", "cl_pos_", "cl_neg_", "codi_student_", "task_type"))}
+            pred_features.append(pf)
+        result["pred"] = self._collate_single(pred_features)
+
+        # expl group
+        if any("expl_input_ids" in f for f in features):
+            expl_features = []
+            for f in features:
+                ef = {
+                    "input_ids": f.get("expl_input_ids"),
+                    "attention_mask": f.get("expl_attention_mask"),
+                    "labels": f.get("expl_labels"),
+                }
+                if ef["input_ids"] is not None:
+                    expl_features.append(ef)
+            if expl_features:
+                result["expl"] = self._collate_single(expl_features)
+
+        # fr group
+        if any("fr_input_ids" in f for f in features):
+            fr_features = []
+            for f in features:
+                ef = {
+                    "input_ids": f.get("fr_input_ids"),
+                    "attention_mask": f.get("fr_attention_mask"),
+                    "labels": f.get("fr_labels"),
+                }
+                if ef["input_ids"] is not None:
+                    fr_features.append(ef)
+            if fr_features:
+                result["fr"] = self._collate_single(fr_features)
+
+        # br group
+        if any("br_input_ids" in f for f in features):
+            br_features = []
+            for f in features:
+                ef = {
+                    "input_ids": f.get("br_input_ids"),
+                    "attention_mask": f.get("br_attention_mask"),
+                    "labels": f.get("br_labels"),
+                }
+                if ef["input_ids"] is not None:
+                    br_features.append(ef)
+            if br_features:
+                result["br"] = self._collate_single(br_features)
+
+        # contrastive positive group
+        if any("cl_pos_input_ids" in f for f in features):
+            cl_pos_features = []
+            for f in features:
+                ef = {
+                    "input_ids": f.get("cl_pos_input_ids"),
+                    "attention_mask": f.get("cl_pos_attention_mask"),
+                    "labels": f.get("cl_pos_labels"),
+                }
+                if ef["input_ids"] is not None:
+                    cl_pos_features.append(ef)
+            if cl_pos_features:
+                result["cl_pos"] = self._collate_single(cl_pos_features)
+
+        # contrastive negative group (for self-adversarial generation)
+        if any("cl_neg_input_ids" in f for f in features):
+            cl_neg_features = []
+            for f in features:
+                ef = {
+                    "input_ids": f.get("cl_neg_input_ids"),
+                    "attention_mask": f.get("cl_neg_attention_mask"),
+                    "labels": f.get("cl_neg_labels"),
+                }
+                if ef["input_ids"] is not None:
+                    cl_neg_features.append(ef)
+            if cl_neg_features:
+                neg_batch = self._collate_single(cl_neg_features)
+                result["cl_neg_input_ids"] = neg_batch["input_ids"]
+                result["cl_neg_attention_mask"] = neg_batch["attention_mask"]
+                result["cl_neg_labels"] = neg_batch["labels"]
+
+        # CODI student group
+        if any("codi_student_input_ids" in f for f in features):
+            codi_features = []
+            for f in features:
+                ef = {
+                    "input_ids": f.get("codi_student_input_ids"),
+                    "attention_mask": f.get("codi_student_attention_mask"),
+                    "labels": f.get("codi_student_labels"),
+                }
+                if ef["input_ids"] is not None:
+                    codi_features.append(ef)
+            if codi_features:
+                result["codi_student"] = self._collate_single(codi_features)
+
+        return result
+
+
+class CausalLMTrainer(Trainer):
+    """Trainer for CausalLM models supporting combined multi-task training."""
+
+    def __init__(self, mode: str = "combined", alpha: float = 0.6, beta: float = 0.2,
+                 gamma: float = 0.2, **kwargs):
+        super().__init__(**kwargs)
+        self.mode = mode
+        self.alpha = alpha
+        self.beta = beta
+        self.gamma = gamma
+
+    @staticmethod
+    def _reduce_loss(loss):
+        if hasattr(loss, "dim") and loss.dim() > 0:
+            return loss.mean()
+        return loss
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        if self.mode == "combined":
+            return self._loss_combined(model, inputs, return_outputs)
+        else:
+            # Single task
+            outputs = model(**inputs)
+            loss = self._reduce_loss(outputs.loss)
+            if return_outputs:
+                return loss, outputs
+            return loss
+
+    def _loss_combined(self, model, inputs, return_outputs):
+        pred_outputs = model(**inputs["pred"])
+        pred_loss = self._reduce_loss(pred_outputs.loss)
+        loss = self.alpha * pred_loss
+
+        if "expl" in inputs:
+            expl_outputs = model(**inputs["expl"])
+            loss += self.beta * self._reduce_loss(expl_outputs.loss)
+            del expl_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        reasoning_loss = pred_loss.new_zeros(())
+        reasoning_count = 0
+        if "fr" in inputs:
+            fr_outputs = model(**inputs["fr"])
+            reasoning_loss += self._reduce_loss(fr_outputs.loss)
+            reasoning_count += 1
+            del fr_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
+        if "br" in inputs:
+            br_outputs = model(**inputs["br"])
+            reasoning_loss += self._reduce_loss(br_outputs.loss)
+            reasoning_count += 1
+            del br_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        if reasoning_count > 0:
+            loss += self.gamma * reasoning_loss / reasoning_count
+
+        if return_outputs:
+            return loss, {"pred": pred_outputs}
+        del pred_outputs
+        gc.collect()
+        torch.cuda.empty_cache()
+        return loss
+
+    def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None, **gen_kwargs):
+        if not isinstance(inputs, dict) or "pred" not in inputs:
+            return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)
+
+        pred_inputs = inputs["pred"]
+        predict_with_generate = getattr(self.args, "predict_with_generate", True)
+        if not predict_with_generate or prediction_loss_only:
+            return super().prediction_step(model, pred_inputs, prediction_loss_only, ignore_keys=ignore_keys)
+
+        has_labels = "labels" in pred_inputs
+        generation_inputs = self._prepare_inputs(dict(pred_inputs))
+
+        generation_kwargs = {
+            "max_new_tokens": getattr(self.args, "generation_max_length", None) or 512,
+        }
+        generation_kwargs.update({k: v for k, v in gen_kwargs.items() if v is not None})
+
+        with torch.no_grad():
+            generated_tokens = model.generate(
+                input_ids=generation_inputs["input_ids"],
+                attention_mask=generation_inputs.get("attention_mask"),
+                **generation_kwargs,
+            )
+            loss = None
+            if has_labels:
+                loss = self.compute_loss(model, inputs).detach()
+
+        # Pad generated tokens to same length for distributed training
+        max_gen_len = generated_tokens.shape[-1]
+        if has_labels:
+            labels = generation_inputs["labels"]
+            # Pad labels to match generated length if needed
+            if labels.shape[-1] < max_gen_len:
+                pad_len = max_gen_len - labels.shape[-1]
+                labels = torch.nn.functional.pad(labels, (0, pad_len), value=-100)
+        else:
+            labels = None
+
+        return loss, generated_tokens, labels
+
+
+class UIEDataCollator(DataCollatorForSeq2Seq):
+    """Data collator that splits features into groups based on training mode."""
+
+    def __init__(self, mode: str = "step_by_step", **kwargs):
+        max_length = kwargs.pop("max_length", None)
+        super().__init__(**kwargs)
+        self.mode = mode
+        self.max_length = max_length
+
+    def __call__(self, features, return_tensors=None):
+        if self.mode == "step_by_step":
+            return self._collate_step_by_step(features, return_tensors)
+        elif self.mode == "revthink":
+            return self._collate_revthink(features, return_tensors)
+        elif self.mode == "combined":
+            return self._collate_combined(features, return_tensors)
+        else:
+            raise ValueError(f"Unknown mode: {self.mode}")
+
+    def _call_base_collator(self, features, return_tensors):
+        return super().__call__(features, return_tensors=return_tensors)
+
+    def _collate_step_by_step(self, features, return_tensors):
+        df = pd.DataFrame(features)
+        pred_cols = [c for c in df.columns if c not in ("aux_labels", "expl_input_ids", "expl_attention_mask")]
+        expl_cols_map = {"aux_labels": "labels", "expl_input_ids": "input_ids", "expl_attention_mask": "attention_mask"}
+        expl_df = df[["aux_labels", "expl_input_ids", "expl_attention_mask"]].rename(columns=expl_cols_map)
+
+        pred_features = df[pred_cols].to_dict("records")
+        expl_features = expl_df.to_dict("records")
+
+        pred_batch = self._call_base_collator(pred_features, return_tensors)
+        expl_batch = self._call_base_collator(expl_features, return_tensors)
+        return {"pred": pred_batch, "expl": expl_batch}
+
+    def _collate_revthink(self, features, return_tensors):
+        df = pd.DataFrame(features)
+        fr_cols = [c for c in df.columns if not c.startswith(("bq_", "br_"))]
+        bq_cols_map = {"bq_input_ids": "input_ids", "bq_attention_mask": "attention_mask", "bq_labels": "labels"}
+        br_cols_map = {"br_input_ids": "input_ids", "br_attention_mask": "attention_mask", "br_labels": "labels"}
+
+        bq_cols = [c for c in df.columns if c.startswith("bq_")]
+        br_cols = [c for c in df.columns if c.startswith("br_")]
+
+        fr_features = df[fr_cols].to_dict("records")
+        bq_features = df[bq_cols].rename(columns=bq_cols_map).to_dict("records") if bq_cols else []
+        br_features = df[br_cols].rename(columns=br_cols_map).to_dict("records") if br_cols else []
+
+        fr_batch = self._call_base_collator(fr_features, return_tensors)
+        result = {"fr": fr_batch}
+        if bq_features:
+            result["bq"] = self._call_base_collator(bq_features, return_tensors)
+        if br_features:
+            result["br"] = self._call_base_collator(br_features, return_tensors)
+        return result
+
+    def _collate_combined(self, features, return_tensors):
+        df = pd.DataFrame(features)
+        result = {}
+
+        # pred group: 只保留 predict 任务的字段，排除所有辅助任务字段
+        pred_cols = [c for c in df.columns if not c.startswith((
+            "expl_", "fr_", "br_", "cl_pos_", "cl_neg_", "codi_student_", "aux_", "task_type"
+        ))]
+        pred_features = df[pred_cols].to_dict("records")
+        result["pred"] = self._call_base_collator(pred_features, return_tensors)
+
+        # expl group
+        if "aux_labels" in df.columns:
+            expl_cols_map = {"aux_labels": "labels", "expl_input_ids": "input_ids", "expl_attention_mask": "attention_mask"}
+            expl_df = df[["aux_labels", "expl_input_ids", "expl_attention_mask"]].rename(columns=expl_cols_map)
+            result["expl"] = self._call_base_collator(expl_df.to_dict("records"), return_tensors)
+
+        # fr group
+        if "fr_input_ids" in df.columns:
+            fr_cols_map = {"fr_input_ids": "input_ids", "fr_attention_mask": "attention_mask", "fr_labels": "labels"}
+            fr_cols = [c for c in df.columns if c.startswith("fr_")]
+            fr_df = df[fr_cols].rename(columns=fr_cols_map)
+            result["fr"] = self._call_base_collator(fr_df.to_dict("records"), return_tensors)
+
+        # br group
+        if "br_input_ids" in df.columns:
+            br_cols_map = {"br_input_ids": "input_ids", "br_attention_mask": "attention_mask", "br_labels": "labels"}
+            br_cols = [c for c in df.columns if c.startswith("br_")]
+            br_df = df[br_cols].rename(columns=br_cols_map)
+            result["br"] = self._call_base_collator(br_df.to_dict("records"), return_tensors)
+
+        # contrastive positive group
+        if "cl_pos_input_ids" in df.columns:
+            cl_pos_map = {"cl_pos_input_ids": "input_ids", "cl_pos_attention_mask": "attention_mask", "cl_pos_labels": "labels"}
+            cl_pos_df = df[["cl_pos_input_ids", "cl_pos_attention_mask", "cl_pos_labels"]].rename(columns=cl_pos_map)
+            result["cl_pos"] = self._call_base_collator(cl_pos_df.to_dict("records"), return_tensors)
+
+        # contrastive negative (input for self-adversarial generation)
+        if "cl_neg_input_ids" in df.columns:
+            cl_neg_map = {"cl_neg_input_ids": "input_ids", "cl_neg_attention_mask": "attention_mask", "cl_neg_labels": "labels"}
+            cl_neg_df = df[["cl_neg_input_ids", "cl_neg_attention_mask", "cl_neg_labels"]].rename(columns=cl_neg_map)
+            cl_neg_collated = self._call_base_collator(cl_neg_df.to_dict("records"), return_tensors)
+            result["cl_neg_input_ids"] = cl_neg_collated["input_ids"]
+            result["cl_neg_attention_mask"] = cl_neg_collated["attention_mask"]
+            result["cl_neg_labels"] = cl_neg_collated["labels"]
+
+        # codi student group
+        if "codi_student_input_ids" in df.columns:
+            codi_map = {"codi_student_input_ids": "input_ids", "codi_student_attention_mask": "attention_mask", "codi_student_labels": "labels"}
+            codi_df = df[["codi_student_input_ids", "codi_student_attention_mask", "codi_student_labels"]].rename(columns=codi_map)
+            result["codi_student"] = self._call_base_collator(codi_df.to_dict("records"), return_tensors)
+
+        return result
+
+
+class ContrastiveTrainer(CausalLMTrainer):
+    """支持 QCRD 风格对比学习的 Trainer。"""
+
+    def __init__(self, contrastive_enabled=False, contrastive_lambda=0.1,
+                 contrastive_margin=0.5, contrastive_temperature=1.5,
+                 contrastive_sample_interval=500, **kwargs):
+        super().__init__(**kwargs)
+        self.contrastive_enabled = contrastive_enabled
+        self.contrastive_lambda = contrastive_lambda
+        self.contrastive_margin = contrastive_margin
+        self.contrastive_temperature = contrastive_temperature
+        self.contrastive_sample_interval = contrastive_sample_interval
+        self.student_snapshots = []
+        self.quality_scorer = QualityScorer()
+
+    @property
+    def _tok(self):
+        return self.processing_class if hasattr(self, 'processing_class') else self.tokenizer
+
+    def _get_raw_model(self):
+        """获取去除 DDP 包装后的原始模型。"""
+        raw_model = self.model
+        while hasattr(raw_model, "module"):
+            raw_model = raw_model.module
+        return raw_model
+
+    def _save_snapshot(self):
+        """保存当前 LoRA adapter 快照到 CPU 用于自对抗。"""
+        raw_model = self._get_raw_model()
+        # 只拷贝 adapter 权重，基座模型冻结不变，节省显存且不干扰 DDP
+        adapter_state = {k: v.cpu().clone() for k, v in raw_model.named_parameters() if v.requires_grad}
+        self.student_snapshots.append(adapter_state)
+        if len(self.student_snapshots) > 2:
+            self.student_snapshots.pop(0)
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    def _generate_negative(self, input_ids, attention_mask):
+        """用早期学生模型高温采样生成负样本。
+
+        通过临时替换 LoRA adapter 权重实现，避免移动整个 DDP 模型。
+        """
+        if not self.student_snapshots:
+            return None
+
+        snapshot_state = self.student_snapshots[0]
+        raw_model = self._get_raw_model()
+
+        # 保存当前 adapter 权重
+        current_state = {k: v.data.clone() for k, v in raw_model.named_parameters() if v.requires_grad}
+
+        try:
+            # 加载快照 adapter 权重
+            with torch.no_grad():
+                for k, v in raw_model.named_parameters():
+                    if v.requires_grad and k in snapshot_state:
+                        v.data.copy_(snapshot_state[k].to(v.device))
+
+            with torch.no_grad():
+                generated = self.model.generate(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    temperature=self.contrastive_temperature,
+                    do_sample=True,
+                    max_new_tokens=256,
+                    pad_token_id=self._tok.pad_token_id or self._tok.eos_token_id,
+                )
+        except Exception:
+            generated = None
+        finally:
+            # 恢复当前 adapter 权重
+            with torch.no_grad():
+                for k, v in raw_model.named_parameters():
+                    if v.requires_grad and k in current_state:
+                        v.data.copy_(current_state[k])
+
+        return generated
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        if not self.contrastive_enabled:
+            return super().compute_loss(model, inputs, return_outputs, **kwargs)
+
+        if self.state.global_step > 0 and self.state.global_step % self.contrastive_sample_interval == 0:
+            self._save_snapshot()
+
+        loss = super().compute_loss(model, inputs, return_outputs=False, **kwargs)
+
+        if self.student_snapshots and "cl_pos" in inputs:
+            cl_loss = self._compute_contrastive_loss(model, inputs)
+            loss = loss + self.contrastive_lambda * cl_loss
+
+        if return_outputs:
+            return loss, {}
+        return loss
+
+    def _compute_contrastive_loss(self, model, inputs):
+        """计算对比损失。"""
+        pos_inputs = inputs["cl_pos"]
+        pos_outputs = model(**pos_inputs)
+        pos_loss = self._reduce_loss(pos_outputs.loss)
+        del pos_outputs
+
+        neg_input_ids = inputs.get("cl_neg_input_ids")
+        neg_attention_mask = inputs.get("cl_neg_attention_mask")
+        neg_labels = inputs.get("cl_neg_labels")
+
+        if neg_input_ids is None or neg_labels is None:
+            return pos_loss
+
+        neg_generated = self._generate_negative(neg_input_ids, neg_attention_mask)
+
+        if neg_generated is not None:
+            input_len = neg_input_ids.shape[1]
+            gen_len = neg_generated.shape[1]
+
+            # 用快照模型生成的完整序列 (input + generated_tokens) 作为负样本输入
+            # 创建 labels: 输入部分 mask 为 -100，生成部分用生成的 token 作 next-token target
+            neg_cl_labels = torch.full_like(neg_generated, -100)
+            if gen_len > input_len + 1:
+                neg_cl_labels[:, input_len:gen_len - 1] = neg_generated[:, input_len + 1:gen_len]
+
+            neg_outputs = model(
+                input_ids=neg_generated,
+                attention_mask=torch.ones_like(neg_generated),
+                labels=neg_cl_labels
+            )
+            neg_loss = self._reduce_loss(neg_outputs.loss)
+            del neg_outputs
+        else:
+            neg_loss = pos_loss.new_zeros(())
+
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        return compute_contrastive_loss(
+            pos_loss, neg_loss.unsqueeze(0),
+            margin=self.contrastive_margin
+        )
+
+
+class CODITrainer(ContrastiveTrainer):
+    """支持 CODI 隐空间推理 + 对比学习的 Trainer。"""
+
+    def __init__(self, codi_enabled=False, codi_num_thoughts=6,
+                 codi_lambda=0.5, codi_teacher_weight=0.5,
+                 codi_student_weight=1.0, **kwargs):
+        super().__init__(**kwargs)
+        self.codi_enabled = codi_enabled
+        self.codi_num_thoughts = codi_num_thoughts
+        self.codi_lambda = codi_lambda
+        self.codi_teacher_weight = codi_teacher_weight
+        self.codi_student_weight = codi_student_weight
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        if not self.codi_enabled:
+            return super().compute_loss(model, inputs, return_outputs, **kwargs)
+
+        # 1. 主任务损失 (predict + explain + forward + backward + contrastive)
+        main_loss = super().compute_loss(model, inputs, return_outputs=False, **kwargs)
+
+        # 2. CODI 损失
+        codi_loss = self._compute_codi_loss(model, inputs)
+        loss = main_loss + self.codi_lambda * codi_loss
+
+        if return_outputs:
+            return loss, {}
+        return loss
+
+    def _find_last_layer(self, model):
+        """查找模型的最后一层，支持多种架构 (含 PEFT 多层嵌套)。
+
+        PEFT Qwen2.5 路径: PeftModel -> .base_model(LoraModel) -> .model(Qwen2ForCausalLM) -> .model(Qwen2Model) -> .layers
+        """
+        raw_model = model
+        while hasattr(raw_model, "module"):
+            raw_model = raw_model.module
+
+        # 显式检查已知路径，避免 BFS 中 getattr 的不确定性
+        layer_attrs = ("layers", "h", "block")
+        sub_attrs = ("model", "base_model", "transformer")
+
+        # 收集所有要检查的子模型
+        to_check = [raw_model]
+        for sub1 in sub_attrs:
+            child1 = getattr(raw_model, sub1, None)
+            if child1 is not None:
+                to_check.append(child1)
+                for sub2 in sub_attrs:
+                    child2 = getattr(child1, sub2, None)
+                    if child2 is not None:
+                        to_check.append(child2)
+                        for sub3 in sub_attrs:
+                            child3 = getattr(child2, sub3, None)
+                            if child3 is not None:
+                                to_check.append(child3)
+                                for sub4 in sub_attrs:
+                                    child4 = getattr(child3, sub4, None)
+                                    if child4 is not None:
+                                        to_check.append(child4)
+
+        # 去重并查找 layers
+        seen = set()
+        for sub_model in to_check:
+            mid = id(sub_model)
+            if mid in seen:
+                continue
+            seen.add(mid)
+            for attr in layer_attrs:
+                if hasattr(sub_model, attr):
+                    return getattr(sub_model, attr)
+            if hasattr(sub_model, "encoder") and hasattr(sub_model.encoder, "block"):
+                return sub_model.encoder.block
+
+        return None
+
+    def _compute_codi_loss(self, model, inputs):
+        """计算 CODI 蒸馏损失。
+
+        Teacher: fr 任务 (forward_reasoning -> 显式 CoT)
+        Student: codi_student 任务 (text + <bot> + thoughts + <eot> -> linearized)
+        蒸馏: 在 <eot> 位置对齐 teacher/student 所有层隐藏状态
+        """
+        device = self.args.device
+
+        if "fr" not in inputs:
+            return torch.tensor(0.0, device=device)
+
+        # 用 hooks 捕获隐藏状态，避免 output_hidden_states 与 gradient_checkpointing 冲突
+        layers = self._find_last_layer(model)
+
+        captured_teacher_hidden = [None]
+        captured_student_hidden = [None]
+
+        def _hook_teacher(module, input, output):
+            if isinstance(output, tuple) and len(output) > 0:
+                captured_teacher_hidden[0] = output[0].detach()
+
+        def _hook_student(module, input, output):
+            if isinstance(output, tuple) and len(output) > 0:
+                captured_student_hidden[0] = output[0]
+
+        # Teacher forward (复用 fr 任务)
+        teacher_inputs = inputs["fr"]
+        hook_handle = None
+        if layers is not None:
+            hook_handle = layers[-1].register_forward_hook(_hook_teacher)
+        else:
+            logger.warning("CODI: Could not find model layers for hook registration. KD loss will be 0.")
+
+        teacher_outputs = model(**teacher_inputs)
+        teacher_loss = self._reduce_loss(teacher_outputs.loss)
+
+        if hook_handle is not None:
+            hook_handle.remove()
+
+        if "codi_student" not in inputs:
+            del teacher_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
+            return self.codi_teacher_weight * teacher_loss
+
+        # Student forward
+        student_inputs = inputs["codi_student"]
+        hook_handle = None
+        if layers is not None:
+            hook_handle = layers[-1].register_forward_hook(_hook_student)
+
+        student_outputs = model(**student_inputs)
+        student_loss = self._reduce_loss(student_outputs.loss)
+
+        if hook_handle is not None:
+            hook_handle.remove()
+
+        # 蒸馏损失: 在 <eot> 位置对齐隐藏状态
+        eot_token_id = self._tok.convert_tokens_to_ids("<eot>")
+        if (eot_token_id is None or
+            captured_teacher_hidden[0] is None or
+            captured_student_hidden[0] is None):
+            kd_loss = torch.tensor(0.0, device=device)
+        else:
+            student_input_ids = student_inputs["input_ids"]
+            has_eot = (student_input_ids == eot_token_id).any(dim=1)
+
+            if not has_eot.all():
+                kd_loss = torch.tensor(0.0, device=device)
+            else:
+                eot_positions = (student_input_ids == eot_token_id).int().argmax(dim=1)
+
+                # Teacher: 序列末尾位置
+                teacher_mask = teacher_inputs["attention_mask"]
+                teacher_last_pos = teacher_mask.sum(dim=1) - 1
+
+                batch_size = captured_teacher_hidden[0].size(0)
+                hidden_device = captured_teacher_hidden[0].device
+                arange = torch.arange(batch_size, device=hidden_device)
+
+                t_hidden = captured_teacher_hidden[0][arange, teacher_last_pos]
+                s_hidden = captured_student_hidden[0][arange, eot_positions]
+
+                kd_loss = F.l1_loss(s_hidden, t_hidden.detach())
+
+        del teacher_outputs, student_outputs
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        return self.codi_teacher_weight * teacher_loss + self.codi_student_weight * student_loss + kd_loss
+
+
+class SPRDTrainer(CausalLMTrainer):
+    """SPRD: Schema-aware Purified Rationale Distillation Trainer.
+
+    Key differences from ContrastiveTrainer:
+    1. Evidence as auxiliary task (Module A): structured IE evidence instead of CoT
+    2. RE-focused contrastive learning (Module D): schema-valid hard negatives
+    3. Per-task loss weights: NER (prediction-dominant) vs RE (balanced + contrastive)
+    4. Support for purified multi-teacher data (Module C)
+
+    Task-specific weights are applied per-sample based on task_type in the batch:
+    - NER: L = ner_alpha·L_pred + ner_beta·L_evidence + ner_gamma·L_verify
+    - RE:  L = re_alpha·L_pred + re_beta·L_evidence + re_gamma·L_verify + contrastive_lambda·L_contrastive
+    """
+
+    def __init__(self, contrastive_enabled=False, contrastive_lambda=0.1,
+                 contrastive_margin=0.5, contrastive_temperature=1.5,
+                 contrastive_sample_interval=500,
+                 ner_alpha=0.85, ner_beta=0.10, ner_gamma=0.05,
+                 re_alpha=0.60, re_beta=0.20, re_gamma=0.10,
+                 **kwargs):
+        # Use RE weights as default for parent (will be overridden per-task in compute_loss)
+        kwargs['alpha'] = re_alpha
+        kwargs['beta'] = re_beta
+        kwargs['gamma'] = re_gamma
+        super().__init__(**kwargs)
+        self.contrastive_enabled = contrastive_enabled
+        self.contrastive_lambda = contrastive_lambda
+        self.contrastive_margin = contrastive_margin
+        self.contrastive_temperature = contrastive_temperature
+        self.contrastive_sample_interval = contrastive_sample_interval
+        self.student_snapshots = []
+        self.quality_scorer = QualityScorer()
+
+        # Task-specific loss weights (applied per-sample based on task_type)
+        self.ner_alpha = ner_alpha
+        self.ner_beta = ner_beta
+        self.ner_gamma = ner_gamma
+        self.re_alpha = re_alpha
+        self.re_beta = re_beta
+        self.re_gamma = re_gamma
+        self._task_types = None  # populated by setup_task_types()
+
+    @property
+    def _tok(self):
+        return self.processing_class if hasattr(self, 'processing_class') else self.tokenizer
+
+    def _get_raw_model(self):
+        raw_model = self.model
+        while hasattr(raw_model, "module"):
+            raw_model = raw_model.module
+        return raw_model
+
+    def setup_task_types(self, train_dataset):
+        """Store task_type list from dataset for per-task loss weighting."""
+        if hasattr(train_dataset, "column_names") and "task_type" in train_dataset.column_names:
+            self._task_types = train_dataset["task_type"]
+
+    @staticmethod
+    def _split_batch_by_task(task_types):
+        ner_indices, re_indices = [], []
+        for i, t in enumerate(task_types):
+            if t == "ner":
+                ner_indices.append(i)
+            else:
+                re_indices.append(i)
+        return ner_indices, re_indices
+
+    @staticmethod
+    def _slice_inputs(inputs, indices):
+        if not indices:
+            return {}
+        result = {}
+        for key, value in inputs.items():
+            if isinstance(value, torch.Tensor):
+                result[key] = value[indices]
+            elif isinstance(value, (list, tuple)):
+                result[key] = [value[i] for i in indices]
+            else:
+                result[key] = value
+        return result
+
+    def _loss_with_weights(self, model, inputs, alpha, beta, gamma, return_outputs=False):
+        pred_outputs = model(**inputs["pred"])
+        pred_loss = self._reduce_loss(pred_outputs.loss)
+        loss = alpha * pred_loss
+
+        if "expl" in inputs:
+            expl_outputs = model(**inputs["expl"])
+            loss += beta * self._reduce_loss(expl_outputs.loss)
+            del expl_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        reasoning_loss = pred_loss.new_zeros(())
+        reasoning_count = 0
+        if "fr" in inputs:
+            fr_outputs = model(**inputs["fr"])
+            reasoning_loss += self._reduce_loss(fr_outputs.loss)
+            reasoning_count += 1
+            del fr_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
+        if "br" in inputs:
+            br_outputs = model(**inputs["br"])
+            reasoning_loss += self._reduce_loss(br_outputs.loss)
+            reasoning_count += 1
+            del br_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        if reasoning_count > 0:
+            loss += gamma * reasoning_loss / reasoning_count
+
+        if return_outputs:
+            return loss, {"pred": pred_outputs}
+        del pred_outputs
+        gc.collect()
+        torch.cuda.empty_cache()
+        return loss
+
+    def _save_snapshot(self):
+        raw_model = self._get_raw_model()
+        adapter_state = {k: v.cpu().clone() for k, v in raw_model.named_parameters() if v.requires_grad}
+        self.student_snapshots.append(adapter_state)
+        if len(self.student_snapshots) > 2:
+            self.student_snapshots.pop(0)
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    def _generate_negative(self, input_ids, attention_mask):
+        if not self.student_snapshots:
+            return None
+
+        snapshot_state = self.student_snapshots[0]
+        raw_model = self._get_raw_model()
+        current_state = {k: v.data.clone() for k, v in raw_model.named_parameters() if v.requires_grad}
+
+        try:
+            with torch.no_grad():
+                for k, v in raw_model.named_parameters():
+                    if v.requires_grad and k in snapshot_state:
+                        v.data.copy_(snapshot_state[k].to(v.device))
+
+            with torch.no_grad():
+                generated = self.model.generate(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    temperature=self.contrastive_temperature,
+                    do_sample=True,
+                    max_new_tokens=256,
+                    pad_token_id=self._tok.pad_token_id or self._tok.eos_token_id,
+                )
+        except Exception:
+            generated = None
+        finally:
+            with torch.no_grad():
+                for k, v in raw_model.named_parameters():
+                    if v.requires_grad and k in current_state:
+                        v.data.copy_(current_state[k])
+
+        return generated
+
+    def _loss_combined(self, model, inputs, return_outputs=False):
+        """Task-specific combined loss: NER and RE use different weights.
+
+        Splits the batch by task_type and applies:
+        - NER: ner_alpha·L_pred + ner_beta·L_evidence + ner_gamma·L_verify
+        - RE:  re_alpha·L_pred + re_beta·L_evidence + re_gamma·L_verify
+        """
+        # task_type stored by collator at batch level (not in model inputs)
+        task_types = inputs.get("task_type") or inputs["pred"].get("task_type")
+        if task_types is None:
+            return self._loss_with_weights(
+                model, inputs, self.re_alpha, self.re_beta, self.re_gamma, return_outputs
+            )
+
+        ner_idx, re_idx = self._split_batch_by_task(task_types)
+        n_ner, n_re = len(ner_idx), len(re_idx)
+        total = n_ner + n_re
+
+        if n_ner == 0:
+            return self._loss_with_weights(
+                model, inputs, self.re_alpha, self.re_beta, self.re_gamma, return_outputs
+            )
+        if n_re == 0:
+            return self._loss_with_weights(
+                model, inputs, self.ner_alpha, self.ner_beta, self.ner_gamma, return_outputs
+            )
+
+        # Mixed batch: split by task, apply per-task weights, combine proportionally
+        loss = None
+        pred_out = None
+
+        for indices, alpha, beta, gamma in [
+            (ner_idx, self.ner_alpha, self.ner_beta, self.ner_gamma),
+            (re_idx, self.re_alpha, self.re_beta, self.re_gamma),
+        ]:
+            sub_inputs = {}
+            for key in inputs:
+                if isinstance(inputs[key], dict):
+                    sub_inputs[key] = self._slice_inputs(inputs[key], indices)
+                else:
+                    sub_inputs[key] = inputs[key]
+
+            sub_loss, sub_out = self._loss_with_weights(
+                model, sub_inputs, alpha, beta, gamma, return_outputs=True
+            )
+            weighted = sub_loss * len(indices) / total
+
+            if loss is None:
+                loss = weighted
+                if sub_out and "pred" in sub_out:
+                    pred_out = sub_out["pred"]
+            else:
+                loss = loss + weighted
+            del sub_loss, sub_out
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        if return_outputs:
+            return loss, {"pred": pred_out}
+        return loss
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        if not self.contrastive_enabled:
+            return self._loss_combined(model, inputs, return_outputs)
+
+        if self.state.global_step > 0 and self.state.global_step % self.contrastive_sample_interval == 0:
+            self._save_snapshot()
+
+        # Base loss with task-specific weights
+        loss = self._loss_combined(model, inputs, return_outputs=False)
+
+        # Contrastive loss only for RE samples (Module D)
+        if self.student_snapshots and "cl_pos" in inputs:
+            task_types = inputs.get("task_type") or inputs["pred"].get("task_type")
+            has_re = any(t == "re" for t in task_types) if task_types else True
+            if has_re:
+                cl_loss = self._compute_contrastive_loss(model, inputs)
+                loss = loss + self.contrastive_lambda * cl_loss
+
+        if return_outputs:
+            return loss, {}
+        return loss
+
+    def _compute_contrastive_loss(self, model, inputs):
+        """Compute contrastive loss with pairwise ranking (Module D).
+
+        Uses self-adversarial negatives from early student snapshots
+        (high-temperature sampling from a frozen copy of the student at
+        an earlier training step). QualityScorer weights negatives by
+        IE-specific quality signals.
+        """
+        pos_inputs = inputs["cl_pos"]
+        pos_outputs = model(**pos_inputs)
+        pos_loss = self._reduce_loss(pos_outputs.loss)
+        del pos_outputs
+
+        neg_input_ids = inputs.get("cl_neg_input_ids")
+        neg_attention_mask = inputs.get("cl_neg_attention_mask")
+        neg_labels = inputs.get("cl_neg_labels")
+
+        if neg_input_ids is None or neg_labels is None:
+            return pos_loss
+
+        neg_generated = self._generate_negative(neg_input_ids, neg_attention_mask)
+
+        if neg_generated is not None:
+            input_len = neg_input_ids.shape[1]
+            gen_len = neg_generated.shape[1]
+
+            neg_cl_labels = torch.full_like(neg_generated, -100)
+            if gen_len > input_len + 1:
+                neg_cl_labels[:, input_len:gen_len - 1] = neg_generated[:, input_len + 1:gen_len]
+
+            neg_outputs = model(
+                input_ids=neg_generated,
+                attention_mask=torch.ones_like(neg_generated),
+                labels=neg_cl_labels
+            )
+            neg_loss = self._reduce_loss(neg_outputs.loss)
+            del neg_outputs
+        else:
+            neg_loss = pos_loss.new_zeros(())
+
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        quality_scores = None
+        try:
+            if neg_generated is not None:
+                neg_text = self._tok.decode(
+                    neg_generated[0][input_len:], skip_special_tokens=True
+                )
+                q_score = self.quality_scorer.score(neg_text)
+                quality_scores = torch.tensor([q_score], device=pos_loss.device)
+        except Exception:
+            pass
+
+        return compute_contrastive_loss(
+            pos_loss, neg_loss.unsqueeze(0),
+            quality_scores=quality_scores,
+            margin=self.contrastive_margin
+        )
+
+
+class UIETrainer(Seq2SeqTrainer):
+    """Custom trainer supporting step_by_step, revthink, and combined modes."""
+
+    def __init__(self, mode: str = "step_by_step", alpha: float = 0.5, beta: float = 0.2,
+                 gamma: float = 0.3, **kwargs):
+        super().__init__(**kwargs)
+        self.mode = mode
+        self.alpha = alpha
+        self.beta = beta
+        self.gamma = gamma
+
+    def _get_prediction_batch(self, inputs):
+        if not isinstance(inputs, dict):
+            return inputs
+        if self.mode in ("step_by_step", "combined") and "pred" in inputs:
+            return inputs["pred"]
+        if self.mode == "revthink":
+            for key in ("pred", "fr", "br", "bq"):
+                if key in inputs:
+                    return inputs[key]
+        return inputs
+
+    @staticmethod
+    def _reduce_loss(loss):
+        if hasattr(loss, "dim") and loss.dim() > 0:
+            return loss.mean()
+        return loss
+
+    def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None, **gen_kwargs):
+        prediction_inputs = self._get_prediction_batch(inputs)
+        if not isinstance(prediction_inputs, dict):
+            return super().prediction_step(model, prediction_inputs, prediction_loss_only, ignore_keys=ignore_keys)
+
+        if not self.args.predict_with_generate or prediction_loss_only:
+            return super().prediction_step(model, prediction_inputs, prediction_loss_only, ignore_keys=ignore_keys)
+
+        has_labels = "labels" in prediction_inputs
+        generation_inputs = self._prepare_inputs(dict(prediction_inputs))
+
+        generation_kwargs = {
+            "max_length": self.args.generation_max_length or getattr(model.config, "max_length", None),
+            "num_beams": self.args.generation_num_beams or getattr(model.config, "num_beams", None),
+        }
+        generation_kwargs.update({k: v for k, v in gen_kwargs.items() if v is not None})
+        generation_kwargs = {k: v for k, v in generation_kwargs.items() if v is not None}
+
+        with torch.no_grad():
+            generated_tokens = model.generate(
+                input_ids=generation_inputs["input_ids"],
+                attention_mask=generation_inputs.get("attention_mask"),
+                **generation_kwargs,
+            )
+            loss = None
+            if has_labels:
+                loss = self.compute_loss(model, inputs).detach()
+                if loss.dim() > 0:
+                    loss = loss.mean()
+
+        if generation_kwargs.get("max_length") is not None and generated_tokens.shape[-1] < generation_kwargs["max_length"]:
+            generated_tokens = self._pad_tensors_to_max_len(generated_tokens, generation_kwargs["max_length"])
+
+        labels = None
+        if has_labels:
+            labels = generation_inputs["labels"]
+            if generation_kwargs.get("max_length") is not None and labels.shape[-1] < generation_kwargs["max_length"]:
+                labels = self._pad_tensors_to_max_len(labels, generation_kwargs["max_length"])
+
+        return loss, generated_tokens, labels
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        if self.mode == "step_by_step":
+            return self._loss_step_by_step(model, inputs, return_outputs)
+        elif self.mode == "revthink":
+            return self._loss_revthink(model, inputs, return_outputs)
+        elif self.mode == "combined":
+            return self._loss_combined(model, inputs, return_outputs)
+        else:
+            raise ValueError(f"Unknown mode: {self.mode}")
+
+    def _loss_step_by_step(self, model, inputs, return_outputs):
+        pred_outputs = model(**inputs["pred"])
+        expl_outputs = model(**inputs["expl"])
+        pred_loss = self._reduce_loss(pred_outputs.loss)
+        expl_loss = self._reduce_loss(expl_outputs.loss)
+        loss = self.alpha * pred_loss + (1 - self.alpha) * expl_loss
+        if return_outputs:
+            return loss, {"pred": pred_outputs, "expl": expl_outputs}
+        return loss
+
+    def _loss_revthink(self, model, inputs, return_outputs):
+        fr_outputs = model(**inputs["fr"])
+        total_loss = self._reduce_loss(fr_outputs.loss)
+        count = 1
+        if "bq" in inputs:
+            bq_outputs = model(**inputs["bq"])
+            total_loss += self._reduce_loss(bq_outputs.loss)
+            count += 1
+        if "br" in inputs:
+            br_outputs = model(**inputs["br"])
+            total_loss += self._reduce_loss(br_outputs.loss)
+            count += 1
+        loss = total_loss / count
+        if return_outputs:
+            return loss, {"fr": fr_outputs}
+        return loss
+
+    def _loss_combined(self, model, inputs, return_outputs):
+        pred_outputs = model(**inputs["pred"])
+        pred_loss = self._reduce_loss(pred_outputs.loss)
+        loss = self.alpha * pred_loss
+
+        if "expl" in inputs:
+            expl_outputs = model(**inputs["expl"])
+            loss += self.beta * self._reduce_loss(expl_outputs.loss)
+            del expl_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        reasoning_loss = pred_loss.new_zeros(())
+        reasoning_count = 0
+        if "fr" in inputs:
+            fr_outputs = model(**inputs["fr"])
+            reasoning_loss += self._reduce_loss(fr_outputs.loss)
+            reasoning_count += 1
+            del fr_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
+        if "br" in inputs:
+            br_outputs = model(**inputs["br"])
+            reasoning_loss += self._reduce_loss(br_outputs.loss)
+            reasoning_count += 1
+            del br_outputs
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        if reasoning_count > 0:
+            loss += self.gamma * reasoning_loss / reasoning_count
+
+        if return_outputs:
+            return loss, {"pred": pred_outputs}
+        del pred_outputs
+        gc.collect()
+        torch.cuda.empty_cache()
+        return loss

@@ -1,0 +1,175 @@
+[
+  {
+    "text": "A genome-wide association study analyzed 425 foxtail millet samples from Xinjiang Academy using 1,304,248 SNPs. 77 QTL regions were detected across three environments. Analysis of LD, genetic structure, clustering, and phylogeny showed regional differences among foxtail millet subgroups.",
+    "entities": [
+      {
+        "start": 45,
+        "end": 59,
+        "text": "foxtail millet",
+        "label": "CROP"
+      },
+      {
+        "start": 115,
+        "end": 126,
+        "text": "QTL regions",
+        "label": "QTL"
+      },
+      {
+        "start": 106,
+        "end": 110,
+        "text": "SNPs",
+        "label": "MRK"
+      },
+      {
+        "start": 2,
+        "end": 31,
+        "text": "genome-wide association study",
+        "label": "BM"
+      }
+    ],
+    "relations": []
+  },
+  {
+    "text": "CRISPR components targeting the sorghum genome were delivered to protoplasts via polyethylene glycol-mediated transfection, both plasmid-mediated and ribonucleoprotein-based. Targeted deep sequencing analyzed frequencies of small insertions and deletions induced by sgRNAs targeting four endogenous sorghum genes.",
+    "entities": [
+      {
+        "start": 32,
+        "end": 39,
+        "text": "sorghum",
+        "label": "CROP"
+      },
+      {
+        "start": 299,
+        "end": 306,
+        "text": "sorghum",
+        "label": "CROP"
+      },
+      {
+        "start": 175,
+        "end": 199,
+        "text": "Targeted deep sequencing",
+        "label": "BM"
+      },
+      {
+        "start": 81,
+        "end": 122,
+        "text": "polyethylene glycol-mediated transfection",
+        "label": "BM"
+      }
+    ],
+    "relations": []
+  },
+  {
+    "text": "Protoplasts were isolated from sorghum leaves. Plants were cultivated under three conditions. Cultivation with seven days of a 16-h light/8-h dark photoperiod followed by three days of continuous darkness yielded the highest viable protoplasts and transfection efficiency.",
+    "entities": [
+      {
+        "start": 31,
+        "end": 38,
+        "text": "sorghum",
+        "label": "CROP"
+      }
+    ],
+    "relations": []
+  },
+  {
+    "text": "ABA Insensitive 5 (ABI5) is a basic leucine zipper transcription factor. There is minimal research on the ABI5 family in foxtail millet.",
+    "entities": [
+      {
+        "start": 0,
+        "end": 17,
+        "text": "ABA Insensitive 5",
+        "label": "GENE"
+      },
+      {
+        "start": 121,
+        "end": 135,
+        "text": "foxtail millet",
+        "label": "CROP"
+      },
+      {
+        "start": 19,
+        "end": 23,
+        "text": "ABI5",
+        "label": "GENE"
+      },
+      {
+        "start": 106,
+        "end": 110,
+        "text": "ABI5",
+        "label": "GENE"
+      }
+    ],
+    "relations": [
+      {
+        "head": "ABA Insensitive 5",
+        "head_start": 0,
+        "head_end": 17,
+        "head_type": "GENE",
+        "tail": "ABI5",
+        "tail_start": 19,
+        "tail_end": 23,
+        "tail_type": "GENE",
+        "label": "CON"
+      }
+    ]
+  },
+  {
+    "text": "Molecular markers identified chromosomal regions with powdery mildew resistance genes and estimated each locus's resistance effect. Twenty-eight F-1 hybrids and eight parental lines from a barley diallel study were inoculated with five isolates of E. graminis.",
+    "entities": [
+      {
+        "start": 54,
+        "end": 79,
+        "text": "powdery mildew resistance",
+        "label": "TRT"
+      },
+      {
+        "start": 145,
+        "end": 156,
+        "text": "F-1 hybrids",
+        "label": "VAR"
+      },
+      {
+        "start": 167,
+        "end": 181,
+        "text": "parental lines",
+        "label": "VAR"
+      },
+      {
+        "start": 189,
+        "end": 195,
+        "text": "barley",
+        "label": "CROP"
+      },
+      {
+        "start": 248,
+        "end": 259,
+        "text": "E. graminis",
+        "label": "BIS"
+      }
+    ],
+    "relations": [
+      {
+        "head": "F-1 hybrids",
+        "head_start": 145,
+        "head_end": 156,
+        "head_type": "VAR",
+        "tail": "barley",
+        "tail_start": 189,
+        "tail_end": 195,
+        "tail_type": "CROP",
+        "label": "CON"
+      },
+      {
+        "head": "parental lines",
+        "head_start": 167,
+        "head_end": 181,
+        "head_type": "VAR",
+        "tail": "barley",
+        "tail_start": 189,
+        "tail_end": 195,
+        "tail_type": "CROP",
+        "label": "CON"
+      }
+    ]
+  }
+]
