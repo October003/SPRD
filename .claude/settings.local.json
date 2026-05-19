@@ -228,7 +228,8 @@
       "Bash(curl -sL \"https://arxiv.org/pdf/2602.01064\" -o \"knowledge_purification.pdf\")",
       "Bash(curl -sL \"https://arxiv.org/abs/2602.01064\" -o \"knowledge_purification.html\")",
       "Bash(curl -sL \"https://arxiv.org/pdf/2405.13014\" -o \"qcrd.pdf\")",
-      "Bash(curl -sL --connect-timeout 30 --max-time 120 \"https://arxiv.org/pdf/2602.01064\" -o \"knowledge_purification.pdf\")"
+      "Bash(curl -sL --connect-timeout 30 --max-time 120 \"https://arxiv.org/pdf/2602.01064\" -o \"knowledge_purification.pdf\")",
+      "Bash(echo \"Exit: $?\")"
     ]
   }
 }

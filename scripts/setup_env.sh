@@ -1,10 +1,10 @@
 #!/bin/bash
-# Setup script for UIE-Distillation conda environment
+# Setup script for SPRD conda environment
 
 set -e
 
 echo "========================================"
-echo "UIE-Distillation Environment Setup"
+echo "SPRD Environment Setup"
 echo "========================================"
 
 # Check if conda is available

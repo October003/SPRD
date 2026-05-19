@@ -395,7 +395,7 @@ schema:
 ## 8. 项目结构
 
 ```
-UIE-Distillation/
+SPRD/
 ├── configs/
 │   ├── qwen7b_sprd.yaml          # SPRD 主配置 (推荐)
 │   ├── t5_large_contrastive.yaml  # T5-large + LoRA + 对比学习
