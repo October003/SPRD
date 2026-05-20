@@ -1,0 +1,116 @@
+# SPRD Multi-Teacher Pool Configuration
+#
+# Usage:
+#   MODE=multi_teacher TEACHERS_CONFIG=configs/teachers.yaml bash scripts/01_augment_sprd.sh
+#   MODE=multi_sample  TEACHERS_CONFIG=configs/teachers.yaml bash scripts/01_augment_sprd.sh
+#
+# Required environment variables:
+#   export DEEPSEEK_API_KEY="..."
+#   export QWEN_API_KEY="..."
+#   export OPENAI_API_KEY="..."        # optional, if using OpenAI-compatible teacher
+#
+# Notes:
+# - multi_teacher mode uses the `teachers:` list below.
+# - multi_sample mode uses `multi_sample_teachers:` if present; otherwise the code can clone
+#   the first available teacher using `sample_temperatures`.
+# - Do not put raw API keys in this file.
+
+# Shared defaults; teacher_clients.py may ignore unknown fields safely.
+defaults:
+  max_tokens: 4096
+  timeout: 120
+  max_retries: 5
+  system_prompt: >-
+    You are an expert information extraction annotator in the agricultural and biological domain.
+    Follow the requested schema and output format exactly. Do not add markdown fences, tables,
+    or explanations outside the required tags.
+
+# ---------------------------------------------------------------------------
+# Multi-teacher mode: use at least two available teachers.
+# ---------------------------------------------------------------------------
+teachers:
+  - name: deepseek_v3_low_temp
+    provider: deepseek
+    model: deepseek-v3.2
+    api_key_env: DEEPSEEK_API_KEY
+    base_url: https://api3.wlai.vip/v1
+    temperature: 0.2
+    max_tokens: 4096
+    timeout: 120
+    max_retries: 5
+    enabled: true
+    system_prompt: >-
+      You are an expert information extraction annotator in the agricultural and biological domain.
+      Be conservative and schema-aware. Copy entity spans and candidate fields exactly.
+
+  - name: qwen_plus_mid_temp
+    provider: qwen
+    model: qwen-plus
+    api_key_env: QWEN_API_KEY
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    temperature: 0.5
+    max_tokens: 4096
+    timeout: 120
+    max_retries: 5
+    enabled: true
+    system_prompt: >-
+      You are an expert agricultural information extraction annotator.
+      Focus on textual grounding, span boundaries, triggers, and relation schema consistency.
+
+  # Optional third teacher. Enable only if OPENAI_API_KEY is available and you want a stronger verifier.
+  - name: gpt4o_mini_verifier
+    provider: openai
+    model: gpt-4o-mini
+    api_key_env: OPENAI_API_KEY
+    base_url: https://api.openai.com/v1
+    temperature: 0.1
+    max_tokens: 4096
+    timeout: 120
+    max_retries: 5
+    enabled: false
+    system_prompt: >-
+      You are a strict information extraction verifier. Preserve the required tag format exactly.
+      A candidate is supported only when the text explicitly supports both the span/type or relation.
+
+# ---------------------------------------------------------------------------
+# Multi-sample mode: same/base teacher sampled at multiple temperatures.
+# This is useful when you have only one strong provider but still want diverse rationales.
+# ---------------------------------------------------------------------------
+sample_temperatures:
+  - 0.2
+  - 0.6
+  - 1.0
+
+multi_sample_teachers:
+  - name: deepseek_v3_sample_t02
+    provider: deepseek
+    model: deepseek-v3.2
+    api_key_env: DEEPSEEK_API_KEY
+    base_url: https://api3.wlai.vip/v1
+    temperature: 0.2
+    max_tokens: 4096
+    timeout: 120
+    max_retries: 5
+    enabled: true
+
+  - name: deepseek_v3_sample_t06
+    provider: deepseek
+    model: deepseek-v3.2
+    api_key_env: DEEPSEEK_API_KEY
+    base_url: https://api3.wlai.vip/v1
+    temperature: 0.6
+    max_tokens: 4096
+    timeout: 120
+    max_retries: 5
+    enabled: true
+
+  - name: deepseek_v3_sample_t10
+    provider: deepseek
+    model: deepseek-v3.2
+    api_key_env: DEEPSEEK_API_KEY
+    base_url: https://api3.wlai.vip/v1
+    temperature: 1.0
+    max_tokens: 4096
+    timeout: 120
+    max_retries: 5
+    enabled: true
