@@ -40,8 +40,8 @@ def compute_metrics_ner(preds: List[str], labels: List[str]) -> Dict[str, float]
         pred_sids.extend([i] * len(parsed_p))
         gold_sids.extend([i] * len(parsed_g))
     results = compute_span_f1(all_preds, all_golds, "ner", pred_sample_ids=pred_sids, gold_sample_ids=gold_sids)
-    # Per-entity-type metrics (no sample_id needed for type breakdown)
-    type_metrics = compute_entity_type_f1(all_preds, all_golds)
+    # Per-entity-type metrics
+    type_metrics = compute_entity_type_f1(all_preds, all_golds, pred_sample_ids=pred_sids, gold_sample_ids=gold_sids)
     for ent_type, metrics in type_metrics.items():
         results[f"type_{ent_type}_f1"] = metrics["f1"]
         results[f"type_{ent_type}_precision"] = metrics["precision"]
@@ -63,7 +63,7 @@ def compute_metrics_re(preds: List[str], labels: List[str]) -> Dict[str, float]:
         gold_sids.extend([i] * len(parsed_g))
     results = compute_span_f1(all_preds, all_golds, "re", pred_sample_ids=pred_sids, gold_sample_ids=gold_sids)
     # Per-relation-type metrics
-    type_metrics = compute_relation_type_f1(all_preds, all_golds)
+    type_metrics = compute_relation_type_f1(all_preds, all_golds, pred_sample_ids=pred_sids, gold_sample_ids=gold_sids)
     for rel_type, metrics in type_metrics.items():
         results[f"type_{rel_type}_f1"] = metrics["f1"]
         results[f"type_{rel_type}_precision"] = metrics["precision"]

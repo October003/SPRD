@@ -125,5 +125,9 @@ def load_teacher_pool(config_path: str, mode: str = "multi_teacher") -> List[Tea
     if not teachers:
         raise ValueError(f"No teachers loaded from {config_path} (mode={mode})")
 
+    if mode == "multi_teacher" and len(teachers) < 2:
+        raise ValueError(f"multi_teacher mode requires at least 2 available teachers, got {len(teachers)}. "
+                         f"Check API keys in configs/teachers.yaml.")
+
     logger.info(f"Loaded {len(teachers)} teachers (mode={mode})")
     return teachers

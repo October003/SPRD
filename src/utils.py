@@ -70,21 +70,33 @@ def compute_span_f1(preds: List[Dict], golds: List[Dict], task_type: str = "ner"
     return {"precision": precision, "recall": recall, "f1": f1}
 
 
-def compute_entity_type_f1(preds: List[Dict], golds: List[Dict]) -> Dict[str, Dict[str, float]]:
+def compute_entity_type_f1(preds: List[Dict], golds: List[Dict],
+                           pred_sample_ids: List[int] = None,
+                           gold_sample_ids: List[int] = None) -> Dict[str, Dict[str, float]]:
     types = set(e["label"] for e in golds)
     results = {}
     for t in types:
-        p = [e for e in preds if e["label"] == t]
-        g = [e for e in golds if e["label"] == t]
-        results[t] = compute_span_f1(p, g, "ner")
+        p_indices = [i for i, e in enumerate(preds) if e["label"] == t]
+        g_indices = [i for i, e in enumerate(golds) if e["label"] == t]
+        p = [preds[i] for i in p_indices]
+        g = [golds[i] for i in g_indices]
+        p_sids = [pred_sample_ids[i] for i in p_indices] if pred_sample_ids else None
+        g_sids = [gold_sample_ids[i] for i in g_indices] if gold_sample_ids else None
+        results[t] = compute_span_f1(p, g, "ner", pred_sample_ids=p_sids, gold_sample_ids=g_sids)
     return results
 
 
-def compute_relation_type_f1(preds: List[Dict], golds: List[Dict]) -> Dict[str, Dict[str, float]]:
+def compute_relation_type_f1(preds: List[Dict], golds: List[Dict],
+                             pred_sample_ids: List[int] = None,
+                             gold_sample_ids: List[int] = None) -> Dict[str, Dict[str, float]]:
     types = set(r["label"] for r in golds)
     results = {}
     for t in types:
-        p = [r for r in preds if r["label"] == t]
-        g = [r for r in golds if r["label"] == t]
-        results[t] = compute_span_f1(p, g, "re")
+        p_indices = [i for i, r in enumerate(preds) if r["label"] == t]
+        g_indices = [i for i, r in enumerate(golds) if r["label"] == t]
+        p = [preds[i] for i in p_indices]
+        g = [golds[i] for i in g_indices]
+        p_sids = [pred_sample_ids[i] for i in p_indices] if pred_sample_ids else None
+        g_sids = [gold_sample_ids[i] for i in g_indices] if gold_sample_ids else None
+        results[t] = compute_span_f1(p, g, "re", pred_sample_ids=p_sids, gold_sample_ids=g_sids)
     return results

@@ -291,7 +291,12 @@ def generate_schema_hard_negatives_ner(
     client: DeepSeekClient,
     entity_types: set = None,
 ) -> List[Dict]:
-    """Generate schema-aware hard negatives for NER."""
+    """Generate schema-aware hard negatives for NER.
+
+    Each hard negative explicitly stores the wrong candidate and pre-built
+    verify_input/verify_target. Does NOT copy gold entities to avoid
+    training gold as unsupported.
+    """
     all_types = entity_types or set(DEFAULT_ENTITY_TYPES)
     entities = sample.get("entities", [])
     if not entities:
@@ -314,13 +319,18 @@ def generate_schema_hard_negatives_ner(
 
         try:
             explanation = client.generate(prompt)
-            neg = dict(sample)
-            neg["task_type"] = "ner"
-            neg["forward_reasoning"] = explanation
-            neg["verify_examples"] = []
-            neg["is_hard_negative"] = True
-            neg["negative_type"] = "wrong_type"
-            neg["is_consistent"] = False
+            wrong_candidate = {"text": entity["text"], "label": wrong_type}
+            neg = {
+                "text": sample["text"],
+                "task_type": "ner",
+                "forward_reasoning": explanation,
+                "negative_candidate": wrong_candidate,
+                "negative_type": "wrong_type",
+                "is_hard_negative": True,
+                "is_consistent": False,
+                "verify_input": f"text: {sample['text']}\n[CANDIDATE] [E] {entity['text']} [T] {wrong_type}",
+                "verify_target": f"[SUPPORTED] No [EVIDENCE] not supported [ERROR_TYPE] wrong_type",
+            }
             negatives.append(neg)
         except Exception as e:
             logger.warning(f"Failed to generate hard negative: {e}")
@@ -368,13 +378,25 @@ def generate_schema_hard_negatives_re(
 
         try:
             explanation = client.generate(prompt)
-            neg = dict(sample)
-            neg["task_type"] = "re"
-            neg["forward_reasoning"] = explanation
-            neg["verify_examples"] = []
-            neg["is_hard_negative"] = True
-            neg["negative_type"] = "schema_valid_hard"
-            neg["is_consistent"] = False
+            wrong_candidate = {
+                "head": rel["head"], "head_type": rel["head_type"],
+                "label": wrong_rel,
+                "tail": rel["tail"], "tail_type": rel["tail_type"],
+            }
+            neg = {
+                "text": sample["text"],
+                "task_type": "re",
+                "forward_reasoning": explanation,
+                "negative_candidate": wrong_candidate,
+                "negative_type": "schema_valid_hard",
+                "is_hard_negative": True,
+                "is_consistent": False,
+                "verify_input": (
+                    f"text: {sample['text']}\n[CANDIDATE] [H] {rel['head']} [T] {rel['head_type']} "
+                    f"[R] {wrong_rel} [O] {rel['tail']} [T] {rel['tail_type']}"
+                ),
+                "verify_target": f"[SUPPORTED] No [EVIDENCE] not supported [ERROR_TYPE] wrong_relation",
+            }
             negatives.append(neg)
         except Exception as e:
             logger.warning(f"Failed to generate hard negative: {e}")
@@ -531,6 +553,12 @@ def augment_one_task_with_multi_teachers(
             parsed_entities = []
             parsed_relations = parse_evidence_relations(evidence) if evidence else []
 
+        # Build verify examples with correct candidate-meta alignment
+        # (candidates were shuffled together with meta, so _build_verify_examples preserves alignment)
+        teacher_verify_examples = _build_verify_examples(
+            sample, task_type, candidates, candidate_meta, verification.get("verification_text", ""),
+        )
+
         teacher_info = getattr(teacher, 'cfg', None)
         teacher_outputs.append({
             "teacher": teacher_name,
@@ -540,6 +568,7 @@ def augment_one_task_with_multi_teachers(
             "verification_consistent": verification.get("is_consistent", False),
             "parsed_entities": parsed_entities,
             "parsed_relations": parsed_relations,
+            "verify_examples": teacher_verify_examples,
         })
 
     # Module C: Purify teacher outputs into consolidated supervision

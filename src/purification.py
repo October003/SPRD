@@ -103,48 +103,102 @@ def purify_schema(
 # Layer 3: Multi-teacher Agreement
 # ============================================================
 
+def _split_blocks(text: str, start_tag: str) -> List[str]:
+    """Split text into blocks at each occurrence of start_tag."""
+    pattern = rf'(?={re.escape(start_tag)})'
+    return [b.strip() for b in re.split(pattern, text) if b.strip()]
+
+
+def _extract_field(block: str, tag: str) -> str:
+    """Extract the value of [TAG] from a block."""
+    m = re.search(re.escape(f'[{tag}]') + r'\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+    return m.group(1).strip() if m else ""
+
+
+def _parse_typed_span(text: str) -> Tuple[str, str]:
+    """Parse 'text ([TYPE] type)' or '[TYPE] type' into (text, type)."""
+    m = re.match(r'(.*?)\s*\(\[TYPE\]\s*(.*?)\)', text)
+    if m:
+        return m.group(1).strip(), m.group(2).strip()
+    # Fallback: just [TYPE]
+    m2 = re.match(r'\[TYPE\]\s*(.*)', text)
+    if m2:
+        return "", m2.group(1).strip()
+    return text.strip(), ""
+
+
 def parse_evidence_entities(evidence_text: str) -> List[Dict]:
-    """Parse entities from evidence text (handles multiple formats)."""
+    """Parse entities from evidence text using block-splitting.
+
+    Extracts: text, label, evidence_span, context_trigger, boundary_reason, schema_note.
+    """
     entities = []
 
-    # Format 1: [ENTITY] text [TYPE] label
-    pattern1 = r'\[ENTITY\]\s*(.*?)\s*\n\[TYPE\]\s*(.*?)(?=\n\[|$)'
-    for m in re.finditer(pattern1, evidence_text, re.DOTALL):
-        entities.append({"text": m.group(1).strip(), "label": m.group(2).strip()})
+    # Format 1: [ENTITY] blocks with optional evidence fields
+    for block in _split_blocks(evidence_text, "[ENTITY]"):
+        ent_text = _extract_field(block, "ENTITY")
+        ent_type = _extract_field(block, "TYPE")
+        if not ent_text or not ent_type:
+            continue
+        entities.append({
+            "text": ent_text,
+            "label": ent_type,
+            "evidence_span": _extract_field(block, "EVIDENCE_SPAN") or ent_text,
+            "context_trigger": _extract_field(block, "CONTEXT_TRIGGER") or "",
+            "boundary_reason": _extract_field(block, "BOUNDARY_REASON") or "",
+            "schema_note": _extract_field(block, "SCHEMA_NOTE") or "",
+        })
 
-    # Format 2: [E] text [T] label
-    pattern2 = r'\[E\]\s*(.*?)\s*\[T\]\s*(.*?)(?=\s*\[E\]|$)'
-    for m in re.finditer(pattern2, evidence_text):
-        entities.append({"text": m.group(1).strip(), "label": m.group(2).strip()})
+    # Format 2: [E] text [T] label (compact format)
+    if not entities:
+        pattern2 = r'\[E\]\s*(.*?)\s*\[T\]\s*(.*?)(?=\s*\[E\]|$)'
+        for m in re.finditer(pattern2, evidence_text):
+            entities.append({"text": m.group(1).strip(), "label": m.group(2).strip()})
 
     return entities
 
 
 def parse_evidence_relations(evidence_text: str) -> List[Dict]:
-    """Parse relations from evidence text (handles multiple formats)."""
+    """Parse relations from evidence text using block-splitting.
+
+    Extracts: head, head_type, label, tail, tail_type,
+              evidence, trigger, schema_note, head_role, tail_role.
+    """
     relations = []
 
-    # Format 1: [HEAD] ... [RELATION] ... [TAIL] ...
-    pattern1 = (
-        r'\[HEAD\]\s*(.*?)\s*\(?\[TYPE\]\s*(.*?)\)?\s*\n'
-        r'\[RELATION\]\s*(.*?)\s*\n'
-        r'\[TAIL\]\s*(.*?)\s*\(?\[TYPE\]\s*(.*?)\)?\s*(?=\n\[|$)'
-    )
-    for m in re.finditer(pattern1, evidence_text, re.DOTALL):
+    # Format 1: [HEAD] blocks with optional evidence fields
+    for block in _split_blocks(evidence_text, "[HEAD]"):
+        head_line = _extract_field(block, "HEAD")
+        tail_line = _extract_field(block, "TAIL")
+        rel = _extract_field(block, "RELATION")
+        if not head_line or not tail_line or not rel:
+            continue
+
+        head, head_type = _parse_typed_span(head_line)
+        tail, tail_type = _parse_typed_span(tail_line)
+
         relations.append({
-            "head": m.group(1).strip(), "head_type": m.group(2).strip(),
-            "label": m.group(3).strip(),
-            "tail": m.group(4).strip(), "tail_type": m.group(5).strip(),
+            "head": head,
+            "head_type": head_type,
+            "label": rel,
+            "tail": tail,
+            "tail_type": tail_type,
+            "evidence": _extract_field(block, "EVIDENCE_SENTENCE") or "",
+            "trigger": _extract_field(block, "TRIGGER") or "",
+            "schema_note": _extract_field(block, "SCHEMA") or "",
+            "head_role": _extract_field(block, "HEAD_ROLE") or "",
+            "tail_role": _extract_field(block, "TAIL_ROLE") or "",
         })
 
-    # Format 2: [H] ... [T] ... [R] ... [O] ... [T] ...
-    pattern2 = r'\[H\]\s*(.*?)\s*\[T\]\s*(.*?)\s*\[R\]\s*(.*?)\s*\[O\]\s*(.*?)\s*\[T\]\s*(.*?)(?=\s*\[H\]|$)'
-    for m in re.finditer(pattern2, evidence_text):
-        relations.append({
-            "head": m.group(1).strip(), "head_type": m.group(2).strip(),
-            "label": m.group(3).strip(),
-            "tail": m.group(4).strip(), "tail_type": m.group(5).strip(),
-        })
+    # Format 2: [H] ... [T] ... [R] ... [O] ... [T] ... (compact format)
+    if not relations:
+        pattern2 = r'\[H\]\s*(.*?)\s*\[T\]\s*(.*?)\s*\[R\]\s*(.*?)\s*\[O\]\s*(.*?)\s*\[T\]\s*(.*?)(?=\s*\[H\]|$)'
+        for m in re.finditer(pattern2, evidence_text):
+            relations.append({
+                "head": m.group(1).strip(), "head_type": m.group(2).strip(),
+                "label": m.group(3).strip(),
+                "tail": m.group(4).strip(), "tail_type": m.group(5).strip(),
+            })
 
     return relations
 
@@ -479,18 +533,32 @@ def _build_purified_evidence_ner(
     agreed_entities: List[Dict],
     teacher_names: List[str],
 ) -> str:
-    """Build purified NER evidence from agreed teacher outputs."""
+    """Build purified NER evidence from agreed teacher outputs.
+
+    Uses teacher-generated evidence fields (evidence_span, context_trigger,
+    boundary_reason, schema_note) when available, falls back to template.
+    """
     parts = []
     for e in agreed_entities:
         teachers = e.get("_teachers", teacher_names)
         teacher_str = ",".join(teachers) if isinstance(teachers, list) else str(teachers)
-        parts.append(
+        evidence_span = e.get("evidence_span", e["text"])
+        context_trigger = e.get("context_trigger", "")
+        boundary_reason = e.get("boundary_reason", "")
+        schema_note = e.get("schema_note", f"{e['label']} type entity")
+
+        block = (
             f"[ENTITY] {e['text']}\n"
             f"[TYPE] {e['label']}\n"
-            f"[EVIDENCE_SPAN] {e['text']}\n"
-            f"[TEACHER_AGREEMENT] {teacher_str}\n"
-            f"[SCHEMA_NOTE] {e['label']} type entity"
+            f"[EVIDENCE_SPAN] {evidence_span}\n"
         )
+        if context_trigger:
+            block += f"[CONTEXT_TRIGGER] {context_trigger}\n"
+        if boundary_reason:
+            block += f"[BOUNDARY_REASON] {boundary_reason}\n"
+        block += f"[SCHEMA_NOTE] {schema_note}\n"
+        block += f"[TEACHER_AGREEMENT] {teacher_str}"
+        parts.append(block)
     return "\n\n".join(parts)
 
 
@@ -498,20 +566,33 @@ def _build_purified_evidence_re(
     agreed_relations: List[Dict],
     teacher_names: List[str],
 ) -> str:
-    """Build purified RE evidence from agreed teacher outputs."""
+    """Build purified RE evidence from agreed teacher outputs.
+
+    Uses teacher-generated evidence fields (evidence, trigger, head_role,
+    tail_role, schema_note) when available, falls back to template.
+    """
     parts = []
     for r in agreed_relations:
         teachers = r.get("_teachers", teacher_names)
         teacher_str = ",".join(teachers) if isinstance(teachers, list) else str(teachers)
-        parts.append(
+        evidence = r.get("evidence", f"{r['head']} ... {r['tail']}")
+        trigger = r.get("trigger", r.get("label", ""))
+        head_role = r.get("head_role", "subject")
+        tail_role = r.get("tail_role", "object")
+        schema_note = r.get("schema_note", f"{r.get('head_type', '')}-{r.get('label', '')}-{r.get('tail_type', '')}")
+
+        block = (
             f"[HEAD] {r['head']} ([TYPE] {r.get('head_type', '')})\n"
             f"[RELATION] {r.get('label', '')}\n"
             f"[TAIL] {r['tail']} ([TYPE] {r.get('tail_type', '')})\n"
-            f"[EVIDENCE_SENTENCE] {r['head']} ... {r['tail']}\n"
-            f"[TRIGGER] {r.get('label', '')}\n"
-            f"[SCHEMA] {r.get('head_type', '')}-{r.get('label', '')}-{r.get('tail_type', '')}\n"
+            f"[EVIDENCE_SENTENCE] {evidence}\n"
+            f"[TRIGGER] {trigger}\n"
+            f"[SCHEMA] {schema_note}\n"
+            f"[HEAD_ROLE] {head_role}\n"
+            f"[TAIL_ROLE] {tail_role}\n"
             f"[TEACHER_AGREEMENT] {teacher_str}"
         )
+        parts.append(block)
     return "\n\n".join(parts)
 
 
@@ -747,47 +828,15 @@ def purify_teacher_outputs(
             "source": "schema_invalid",
         })
 
-    # Build verification examples from teacher outputs
-    # Each example has verify_input/verify_target for direct use in training
+    # Collect verify examples from teacher outputs (pre-built with correct candidate alignment)
+    # Each teacher's verify_examples were built by _build_verify_candidates which preserves
+    # the candidate-meta alignment after shuffling.
     verify_examples = []
     for t_out in teacher_outputs:
-        verification = t_out.get("verification", "")
-        supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification, re.IGNORECASE)
-        evidence_spans = re.findall(r'\[EVIDENCE\]\s*(.*?)(?=\[|$)', verification, re.IGNORECASE)
-        error_types = re.findall(r'\[ERROR_TYPE\]\s*(\w+)', verification, re.IGNORECASE)
-
-        # Get candidate info from the original candidate_meta if available
-        # Fall back to building from gold labels
-        gold_ents = gold_entities or []
-        gold_rels = gold_relations or []
-
-        for i, tag in enumerate(supported_tags):
-            is_supported = tag.strip().lower() == "yes"
-            evidence = evidence_spans[i].strip() if i < len(evidence_spans) else ""
-            error_type = error_types[i].strip() if i < len(error_types) else ("none" if is_supported else "unknown")
-
-            # Build candidate string for verify_input
-            # Use gold labels as candidates (since teacher verification was done against them)
-            if task_type == "ner" and i < len(gold_ents):
-                e = gold_ents[i]
-                cand_str = f"[E] {e['text']} [T] {e['label']}"
-            elif task_type == "re" and i < len(gold_rels):
-                r = gold_rels[i]
-                cand_str = f"[H] {r['head']} [T] {r.get('head_type', '')} [R] {r.get('label', '')} [O] {r['tail']} [T] {r.get('tail_type', '')}"
-            else:
-                cand_str = f"candidate_{i}"
-
-            verify_input = f"text: {text}\n[CANDIDATE] {cand_str}"
-            verify_target = f"[SUPPORTED] {'Yes' if is_supported else 'No'} [EVIDENCE] {evidence} [ERROR_TYPE] {error_type}"
-
-            verify_examples.append({
-                "teacher": t_out.get("teacher", ""),
-                "verify_input": verify_input,
-                "verify_target": verify_target,
-                "is_supported": is_supported,
-                "evidence": evidence,
-                "error_type": error_type,
-            })
+        teacher_vex = t_out.get("verify_examples", [])
+        for vex in teacher_vex:
+            vex["teacher"] = t_out.get("teacher", "")
+        verify_examples.extend(teacher_vex)
 
     # Purification report
     report = {

@@ -58,7 +58,7 @@ def format_entity_types(schema: dict) -> str:
     ENTITY_DESCRIPTIONS = {
         "CROP": "crop species (e.g., 谷子, maize)",
         "VAR": "crop varieties/cultivars (e.g., 晋谷21号)",
-        "TRT": "traits or experimental conditions (e.g., 株高, 千粒重)",
+        "TRT": "phenotypic, agronomic, quality, yield, morphology, resistance or physiological traits (e.g., 株高, 千粒重, 抗倒伏性)",
         "GST": "growth stage / phenological period (e.g., 出苗期, 拔节期)",
         "GENE": "genes or gene symbols (e.g., Waxy, Rht-B1)",
         "QTL": "quantitative trait loci (e.g., qPH3.1)",
@@ -125,7 +125,7 @@ For EACH gold triple, generate structured evidence in EXACTLY this format:
 [RELATION] <relation>
 [TAIL] <object> ([TYPE] <tail_type>)
 [EVIDENCE_SENTENCE] <exact sentence or span from text supporting this relation>
-[TRIGGER] <the key word/phrase that signals this relation (e.g., "encoded by", "located on", "affects")>
+[TRIGGER] <the key word/phrase that signals this relation (e.g., "采用", "具有", "影响", "定位于", "属于")>
 [SCHEMA] <head_type>-<relation>-<tail_type> and brief justification>
 [HEAD_ROLE] <role of subject in this relation context>
 [TAIL_ROLE] <role of object in this relation context>
@@ -212,4 +212,55 @@ Explain in 1-2 sentences why the wrong triple is incorrect, focusing on:
 - Why the text does not support this relation
 
 Explanation:""",
+}
+
+
+# ============================================================
+# Candidate Discovery Prompts (for Module C / Module D)
+# ============================================================
+# These prompts generate candidates from text + schema WITHOUT gold labels.
+# Module C uses them for multi-teacher purification of discovered candidates.
+# Module D uses them for candidate-level contrastive learning.
+
+CANDIDATE_DISCOVERY_PROMPTS = {
+    "ner": """You are an expert named entity recognizer in the agricultural/biological domain.
+
+Task: Extract ALL entities from the text. For each entity, provide structured evidence.
+
+Text: {text}
+
+ALLOWED entity types:
+{entity_types_description}
+
+For EACH entity you find, output in EXACTLY this format:
+
+[ENTITY] <entity text>
+[TYPE] <entity type>
+[EVIDENCE_SPAN] <exact span from text>
+[CONTEXT_TRIGGER] <surrounding keywords that signal this entity>
+[CONFIDENCE] <high / medium / low>
+
+Extract all entities you can identify. Do NOT invent entities not supported by the text.""",
+
+    "re": """You are an expert relation extractor in the agricultural/biological domain.
+
+Task: Extract ALL relation triples from the text. For each triple, provide structured evidence.
+
+Text: {text}
+
+ALLOWED entity types: {entity_types_flat}
+ALLOWED relation types and schema constraints:
+{schema_description}
+
+For EACH relation triple you find, output in EXACTLY this format:
+
+[HEAD] <subject> ([TYPE] <head_type>)
+[RELATION] <relation>
+[TAIL] <object> ([TYPE] <tail_type>)
+[EVIDENCE_SENTENCE] <exact sentence supporting this>
+[TRIGGER] <key word/phrase signaling this relation>
+[SCHEMA] <head_type>-<relation>-<tail_type> justification>
+[CONFIDENCE] <high / medium / low>
+
+Extract all relations you can identify. Do NOT invent relations not supported by the text.""",
 }

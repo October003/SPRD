@@ -15,6 +15,7 @@ from config import Config
 from data_loader import load_dataset, load_augmented, linearize_sample
 from model_utils import UIEDataCollator, UIETrainer, CausalLMDataCollator, CausalLMTrainer, ContrastiveTrainer, CODITrainer, SPRDTrainer
 from metrics import build_compute_metrics
+from schema import load_schema
 from utils import setup_logging
 
 logger = logging.getLogger(__name__)
@@ -368,6 +369,32 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
         model_inputs["cl_neg_attention_mask"] = pred_enc["attention_mask"]
         model_inputs["cl_neg_labels"] = pred_enc["labels"]
 
+    # Candidate-level contrastive (QCRD migration): separate pos/neg inputs
+    cl_cand_pos_inputs_raw = examples.get("cl_cand_pos_input", [""] * len(inputs))
+    cl_cand_neg_inputs_raw = examples.get("cl_cand_neg_input", [""] * len(inputs))
+    cl_cand_pos_targets = examples.get("cl_cand_pos_target", [""] * len(inputs))
+    cl_cand_neg_targets = examples.get("cl_cand_neg_target", [""] * len(inputs))
+    has_cl_cand = [bool(c and c.strip()) for c in cl_cand_pos_inputs_raw]
+    if any(has_cl_cand):
+        # Positive pair: pos_input → supported
+        cl_cand_pos_texts = _apply_chat_template(tokenizer, cl_cand_pos_inputs_raw, has_chat_template)
+        cl_cand_pos_enc = _causal_tokenize_pair(tokenizer, cl_cand_pos_texts, cl_cand_pos_targets, max_input_len, max_output_len)
+        for i in range(len(cl_cand_pos_enc["labels"])):
+            if not has_cl_cand[i]:
+                cl_cand_pos_enc["labels"][i] = [-100] * len(cl_cand_pos_enc["labels"][i])
+        model_inputs["cl_cand_pos_input_ids"] = cl_cand_pos_enc["input_ids"]
+        model_inputs["cl_cand_pos_attention_mask"] = cl_cand_pos_enc["attention_mask"]
+        model_inputs["cl_cand_pos_labels"] = cl_cand_pos_enc["labels"]
+        # Negative pair: neg_input (different candidate) → unsupported
+        cl_cand_neg_texts = _apply_chat_template(tokenizer, cl_cand_neg_inputs_raw, has_chat_template)
+        cl_cand_neg_enc = _causal_tokenize_pair(tokenizer, cl_cand_neg_texts, cl_cand_neg_targets, max_input_len, max_output_len)
+        for i in range(len(cl_cand_neg_enc["labels"])):
+            if not has_cl_cand[i]:
+                cl_cand_neg_enc["labels"][i] = [-100] * len(cl_cand_neg_enc["labels"][i])
+        model_inputs["cl_cand_neg_input_ids"] = cl_cand_neg_enc["input_ids"]
+        model_inputs["cl_cand_neg_attention_mask"] = cl_cand_neg_enc["attention_mask"]
+        model_inputs["cl_cand_neg_labels"] = cl_cand_neg_enc["labels"]
+
     # CODI: Student 任务 (隐空间推理)
     if codi_enabled:
         ct_token = " <ct>" * codi_num_thoughts
@@ -522,6 +549,45 @@ def main():
                 parts.append(f"[HEAD] {r['head']} ([TYPE] {r['head_type']})\n[RELATION] {r['label']}\n[TAIL] {r['tail']} ([TYPE] {r['tail_type']})\n[EVIDENCE] {r['head']} ... {r['tail']}\n[TRIGGER] {r['label']}\n[HEAD_ROLE] subject\n[TAIL_ROLE] object\n[SCHEMA] {r['label']} relation")
             return "\n\n".join(parts)
 
+        def _build_candidate_contrastive(sample, task_type, contrastive_candidates):
+            """Build candidate-level contrastive pairs from teacher conflicts (QCRD migration).
+
+            Returns (pos_input, pos_target, neg_input, neg_target).
+            Positive and negative have DIFFERENT inputs (different candidate relations).
+            """
+            if task_type != "re" or not contrastive_candidates:
+                return "", "", "", ""
+
+            # Find first teacher_conflict pair with both positive and negative
+            for cand in contrastive_candidates:
+                if cand.get("source") != "teacher_conflict":
+                    continue
+                pos = cand.get("positive")
+                neg = cand.get("negative")
+                if not pos or not neg:
+                    continue
+
+                head = pos.get("head", pos.get("text", ""))
+                head_type = pos.get("head_type", pos.get("label", ""))
+                tail = pos.get("tail", "")
+                tail_type = pos.get("tail_type", "")
+                pos_rel = pos.get("label", "")
+                neg_rel = neg.get("label", "")
+
+                # Positive input: correct candidate relation
+                pos_str = f"[H] {head} [T] {head_type} [R] {pos_rel} [O] {tail} [T] {tail_type}"
+                pos_input = f"candidate_verify: {sample['text']} [CANDIDATE] {pos_str}"
+                pos_target = f"[SUPPORTED] Yes [EVIDENCE] {head} ... {tail}"
+
+                # Negative input: wrong candidate relation (same entity pair, different relation)
+                neg_str = f"[H] {head} [T] {head_type} [R] {neg_rel} [O] {tail} [T] {tail_type}"
+                neg_input = f"candidate_verify: {sample['text']} [CANDIDATE] {neg_str}"
+                neg_target = f"[SUPPORTED] No [EVIDENCE] {head} ... {tail} [ERROR_TYPE] wrong_relation"
+
+                return pos_input, pos_target, neg_input, neg_target
+
+            return "", "", "", ""
+
         from datasets import Dataset
 
         original_list = [s for s in dataset["train"]]
@@ -529,77 +595,75 @@ def main():
         replaced = 0
 
         for s in original_list:
-            # Determine task types for this sample
-            has_entities = bool(s.get("entities"))
-            has_relations = bool(s.get("relations"))
-            tasks = []
-            if has_entities:
-                tasks.append("ner")
-            if has_relations:
-                tasks.append("re")
+            # Use existing task_type from expand_ie_tasks() — do NOT re-infer
+            task_type = s.get("task_type")
+            if task_type is None:
+                task_type = "re" if s.get("relations") else "ner"
 
-            for task_type in tasks:
-                key = (s["text"], task_type)
-                new_s = dict(s)
-                new_s["task_type"] = task_type
-                new_s["linearized"] = linearize_sample(s, pipeline=cfg.pipeline_re) if task_type == "re" and cfg.pipeline_re else (
-                    linearize_entities(s.get("entities", [])) if task_type == "ner" else linearize_relations(s.get("relations", []))
+            key = (s["text"], task_type)
+            new_s = dict(s)
+            new_s["task_type"] = task_type
+            new_s["linearized"] = linearize_sample(s, pipeline=cfg.pipeline_re) if task_type == "re" and cfg.pipeline_re else (
+                linearize_entities(s.get("entities", [])) if task_type == "ner" else linearize_relations(s.get("relations", []))
+            )
+
+            if key in aug_by_key:
+                aug = aug_by_key[key]
+                # Module C: purified evidence is the primary training target for explain task
+                purified_evidence = aug.get("purified_evidence", "")
+                fwd = purified_evidence if purified_evidence else aug.get("forward_reasoning", "")
+                new_s["forward_reasoning"] = fwd
+                # Module B: flatten verify examples into separate training instances
+                new_s["verify_examples"] = aug.get("verify_examples", [])
+                new_s["verification_consistent"] = aug.get("verification_consistent", True)
+                # Module D: contrastive candidates from teacher conflicts
+                # Convert to candidate-level contrastive pairs (QCRD migration)
+                contrastive_candidates = aug.get("contrastive_candidates", [])
+                new_s["contrastive_candidates"] = contrastive_candidates
+                # Build candidate-level contrastive: separate pos/neg inputs
+                cl_pos_input, cl_pos_target, cl_neg_input, cl_neg_target = _build_candidate_contrastive(
+                    s, task_type, contrastive_candidates
                 )
+                new_s["cl_cand_pos_input"] = cl_pos_input
+                new_s["cl_cand_pos_target"] = cl_pos_target
+                new_s["cl_cand_neg_input"] = cl_neg_input
+                new_s["cl_cand_neg_target"] = cl_neg_target
+                merged.append(new_s)
+                replaced += 1
 
-                if key in aug_by_key:
-                    aug = aug_by_key[key]
-                    # Module C: purified evidence is the primary training target for explain task
-                    purified_evidence = aug.get("purified_evidence", "")
-                    fwd = purified_evidence if purified_evidence else aug.get("forward_reasoning", "")
-                    new_s["forward_reasoning"] = fwd
-                    # Module B: flatten verify examples into separate training instances
-                    new_s["verify_examples"] = aug.get("verify_examples", [])
-                    new_s["verification_consistent"] = aug.get("verification_consistent", True)
-                    # Module D: contrastive candidates from teacher conflicts
-                    new_s["contrastive_candidates"] = aug.get("contrastive_candidates", [])
-                    merged.append(new_s)
-                    replaced += 1
-
-                    # Flatten verify examples as separate training samples
-                    for vex in aug.get("verify_examples", []):
-                        verify_s = dict(new_s)
-                        verify_s["task_type"] = f"verify_{task_type}"
-                        verify_s["verify_input"] = vex["verify_input"]
-                        verify_s["verify_target"] = vex["verify_target"]
-                        verify_s["is_verify_sample"] = True
-                        merged.append(verify_s)
+                # Flatten verify examples as separate training samples
+                for vex in aug.get("verify_examples", []):
+                    verify_s = dict(new_s)
+                    verify_s["task_type"] = f"verify_{task_type}"
+                    verify_s["verify_input"] = vex["verify_input"]
+                    verify_s["verify_target"] = vex["verify_target"]
+                    verify_s["is_verify_sample"] = True
+                    merged.append(verify_s)
+            else:
+                # No augmented data: generate simple evidence from gold
+                if task_type == "ner":
+                    new_s.setdefault("forward_reasoning", _simple_evidence_ner(s))
                 else:
-                    # No augmented data: generate simple evidence from gold
-                    if task_type == "ner":
-                        new_s.setdefault("forward_reasoning", _simple_evidence_ner(s))
-                    else:
-                        new_s.setdefault("forward_reasoning", _simple_evidence_re(s))
-                    new_s["verify_examples"] = []
-                    merged.append(new_s)
+                    new_s.setdefault("forward_reasoning", _simple_evidence_re(s))
+                new_s["verify_examples"] = []
+                merged.append(new_s)
 
         # Hard negatives: enter verify loss only (not predict/explain/forward)
+        # Use pre-built verify_input/verify_target from augmentation (not gold entities/relations)
         for neg in hard_negatives_list:
             task_type = neg.get("task_type", "ner")
-            neg["linearized"] = linearize_sample(neg, pipeline=cfg.pipeline_re)
-            # Create a verify-only sample from the hard negative
-            verify_s = dict(neg)
-            verify_s["task_type"] = f"verify_{task_type}"
-            # Build verify_input from the wrong annotation
-            if task_type == "ner" and neg.get("entities"):
-                wrong_ents = neg.get("entities", [])
-                cand_str = " ".join(f"[E] {e['text']} [T] {e['label']}" for e in wrong_ents[:1])
-                verify_s["verify_input"] = f"text: {neg['text']}\n[CANDIDATE] {cand_str}"
-                verify_s["verify_target"] = "[SUPPORTED] No [EVIDENCE] this annotation is incorrect [ERROR_TYPE] wrong_answer"
-            elif task_type == "re" and neg.get("relations"):
-                wrong_rels = neg.get("relations", [])
-                r = wrong_rels[0]
-                cand_str = f"[H] {r['head']} [T] {r.get('head_type','')} [R] {r.get('label','')} [O] {r['tail']} [T] {r.get('tail_type','')}"
-                verify_s["verify_input"] = f"text: {neg['text']}\n[CANDIDATE] {cand_str}"
-                verify_s["verify_target"] = "[SUPPORTED] No [EVIDENCE] this relation is incorrect [ERROR_TYPE] wrong_answer"
-            else:
-                continue
-            verify_s["is_hard_negative"] = True
-            verify_s["is_verify_sample"] = True
+            verify_input = neg.get("verify_input", "")
+            verify_target = neg.get("verify_target", "")
+            if not verify_input or not verify_target:
+                continue  # Skip malformed hard negatives
+            verify_s = {
+                "text": neg["text"],
+                "task_type": f"verify_{task_type}",
+                "verify_input": verify_input,
+                "verify_target": verify_target,
+                "is_hard_negative": True,
+                "is_verify_sample": True,
+            }
             merged.append(verify_s)
 
         dataset["train"] = Dataset.from_list(merged)
@@ -737,6 +801,13 @@ def main():
         val_task_types = dataset["val"]["task_type"]
     compute_metrics = build_compute_metrics(tokenizer, sample_task, task_types=val_task_types)
 
+    # Load schema for QualityScorer and prompt injection
+    schema = None
+    schema_config_path = getattr(cfg, 'schema_config_path', None)
+    if schema_config_path:
+        schema = load_schema(config_path=schema_config_path)
+        logger.info(f"Loaded schema from {schema_config_path}")
+
     # Trainer
     if is_causal:
         if getattr(cfg, 'sprd_enabled', False):
@@ -752,6 +823,7 @@ def main():
                 re_alpha=getattr(cfg, 're_alpha', 0.60),
                 re_beta=getattr(cfg, 're_beta', 0.20),
                 re_gamma=getattr(cfg, 're_gamma', 0.10),
+                schema=schema,
                 mode="combined",
                 alpha=cfg.alpha,
                 beta=cfg.beta,
@@ -796,6 +868,7 @@ def main():
                 contrastive_margin=cfg.contrastive_margin,
                 contrastive_temperature=cfg.contrastive_temperature,
                 contrastive_sample_interval=cfg.contrastive_sample_interval,
+                schema=schema,
                 mode="combined",
                 alpha=cfg.alpha,
                 beta=cfg.beta,
@@ -866,6 +939,12 @@ def main():
         # Final evaluation
         if "test" in tokenized:
             logger.info("Running final evaluation on test set")
+            # Rebuild compute_metrics with test task_types (may differ from val)
+            test_task_types = None
+            if sample_task == "mixed" and "test" in dataset:
+                test_task_types = dataset["test"]["task_type"]
+            if test_task_types is not None:
+                trainer.compute_metrics = build_compute_metrics(tokenizer, sample_task, task_types=test_task_types)
             results = trainer.evaluate(tokenized["test"])
             logger.info(f"Test results: {results}")
             with open(os.path.join(cfg.output_dir, "test_results.json"), "w") as f:

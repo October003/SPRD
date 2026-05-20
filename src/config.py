@@ -87,6 +87,7 @@ class Config:
     schema_entity_types: Optional[List[str]] = None   # 如 ["CROP", "VAR", "GENE", ...]
     schema_relation_types: Optional[List[str]] = None  # 如 ["CON", "USE", "HAS", ...]
     schema_relation_constraints: Optional[Dict[str, Dict[str, List[str]]]] = None
+    schema_config_path: Optional[str] = None  # path to configs/schema.yaml
     # 格式: {"CON": {"head": ["VAR", "GENE"], "tail": ["CROP", "GENE"]}, ...}
 
     model_type: str = "auto"  # "auto", "seq2seq", or "causal"
@@ -169,6 +170,7 @@ class Config:
             ("schema", "entity_types"): "schema_entity_types",
             ("schema", "relation_types"): "schema_relation_types",
             ("schema", "relation_constraints"): "schema_relation_constraints",
+            ("schema", "config_path"): "schema_config_path",
         }
         for section_name, section_val in data.items():
             if isinstance(section_val, dict):
