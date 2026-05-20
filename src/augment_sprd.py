@@ -1188,8 +1188,8 @@ def main():
                         help="Augmentation mode")
     parser.add_argument("--api_key", type=str, default=None,
                         help="API key for single-teacher mode")
-    parser.add_argument("--base_url", type=str, default="https://api.deepseek.com")
-    parser.add_argument("--model", type=str, default="deepseek-chat")
+    parser.add_argument("--base_url", type=str, default="https://api3.wlai.vip/v1")
+    parser.add_argument("--model", type=str, default="deepseek-v3.2")
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--batch_size", type=int, default=10)
     parser.add_argument("--resume", type=bool, default=True)
