@@ -24,6 +24,7 @@ from prompts import (
     SCHEMA_EVIDENCE_PROMPTS,
     VERIFICATION_PROMPTS,
     HARD_NEGATIVE_SCHEMA_PROMPTS,
+    CANDIDATE_DISCOVERY_PROMPTS,
     format_relation_schema,
     format_entity_types,
 )
@@ -130,21 +131,69 @@ def verify_candidates(
     prompt = VERIFICATION_PROMPTS[task_type].format(**fmt_kwargs)
     verification = client.generate(prompt)
 
-    # Parse per-candidate [SUPPORTED] tags
-    supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification, re.IGNORECASE)
+    # Parse per-candidate [SUPPORTED] tags with block-based matching
+    def _extract_tag(text, tag):
+        return [m.group(1).strip() for m in re.finditer(
+            rf'\[{tag}\]\s*(.*?)(?=\n\[|$)', text, re.IGNORECASE | re.DOTALL
+        )]
 
-    if candidate_meta and supported_tags:
-        # Check consistency: gold should be Yes, negative should be No
+    if candidate_meta:
+        # Block-based: split by [ENTITY] or [HEAD], match to candidates
+        if task_type == "ner":
+            blocks = re.split(r'(?=\[ENTITY\])', verification)
+            blocks = [b.strip() for b in blocks if b.strip() and '[ENTITY]' in b]
+        else:
+            blocks = re.split(r'(?=\[HEAD\])', verification)
+            blocks = [b.strip() for b in blocks if b.strip() and '[HEAD]' in b]
+
         correct = 0
-        total = min(len(supported_tags), len(candidate_meta))
-        for i in range(total):
-            expected = candidate_meta[i].get("expected", "yes")
-            actual = supported_tags[i].strip().lower()
-            if expected.lower() == actual:
+        total = len(candidate_meta)
+        matched_indices = set()
+
+        for meta in candidate_meta:
+            expected = meta.get("expected", "yes").lower()
+            cand = meta.get("candidate", {})
+            actual = None
+
+            if task_type == "ner":
+                ct = cand.get("text", "").strip().lower()
+                cl = cand.get("label", "").strip().lower()
+                for j, block in enumerate(blocks):
+                    if j in matched_indices:
+                        continue
+                    bt = re.search(r'\[ENTITY\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+                    bl = re.search(r'\[TYPE\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+                    if bt and bl and bt.group(1).strip().lower() == ct and bl.group(1).strip().lower() == cl:
+                        supp = _extract_tag(block, "SUPPORTED")
+                        actual = supp[0].strip().lower() if supp else None
+                        matched_indices.add(j)
+                        break
+            else:
+                h = cand.get("head", "").strip().lower()
+                r = cand.get("label", "").strip().lower()
+                t = cand.get("tail", "").strip().lower()
+                for j, block in enumerate(blocks):
+                    if j in matched_indices:
+                        continue
+                    bh = re.search(r'\[HEAD\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+                    br = re.search(r'\[RELATION\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+                    bt = re.search(r'\[TAIL\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+                    if (bh and br and bt
+                            and bh.group(1).strip().lower() == h
+                            and br.group(1).strip().lower() == r
+                            and bt.group(1).strip().lower() == t):
+                        supp = _extract_tag(block, "SUPPORTED")
+                        actual = supp[0].strip().lower() if supp else None
+                        matched_indices.add(j)
+                        break
+
+            if actual is not None and actual == expected:
                 correct += 1
+
         is_consistent = total > 0 and correct == total
     else:
-        # Fallback: no metadata, check all supported
+        # Fallback: sequential tag check
+        supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification, re.IGNORECASE)
         has_unsupported = any(t.lower() == "no" for t in supported_tags)
         is_consistent = not has_unsupported
 
@@ -282,6 +331,97 @@ def generate_candidate_negatives_re(
     return text, meta
 
 
+def generate_discovered_candidates(
+    client: DeepSeekClient,
+    sample: Dict,
+    task_type: str,
+    schema: dict = None,
+) -> Tuple[str, List[Dict]]:
+    """Generate candidates from text + schema WITHOUT gold labels (Module C/D).
+
+    Uses CANDIDATE_DISCOVERY_PROMPTS: LLM extracts entities/relations from text
+    independently. Discovered candidates that don't match gold become false-positive
+    hard negatives for Module D contrastive learning.
+    """
+    text = sample["text"]
+
+    fmt_kwargs = {"text": text}
+    if schema:
+        if task_type == "ner":
+            fmt_kwargs["entity_types_description"] = format_entity_types(schema)
+        else:
+            fmt_kwargs["schema_description"] = format_relation_schema(schema)
+            fmt_kwargs["entity_types_flat"] = ", ".join(sorted(schema.get("entity_types", set())))
+    else:
+        if task_type == "ner":
+            fmt_kwargs["entity_types_description"] = "CROP, VAR, TRT, GST, GENE, QTL, MRK, CHR, BM, CROSS, ABS, BIS"
+        else:
+            fmt_kwargs["schema_description"] = "CON, USE, HAS, AFF, OCI, LOI"
+            fmt_kwargs["entity_types_flat"] = "CROP, VAR, TRT, GST, GENE, QTL, MRK, CHR, BM, CROSS, ABS, BIS"
+
+    prompt = CANDIDATE_DISCOVERY_PROMPTS[task_type].format(**fmt_kwargs)
+    try:
+        response = client.generate(prompt)
+    except Exception as e:
+        logger.warning(f"Discovery generation failed: {e}")
+        return "", []
+
+    # Parse discovered candidates
+    if task_type == "ner":
+        discovered = parse_evidence_entities(response)
+    else:
+        discovered = parse_evidence_relations(response)
+
+    return response, discovered
+
+
+def find_false_positive_negatives(
+    discovered: List[Dict],
+    gold: List[Dict],
+    task_type: str,
+) -> List[Dict]:
+    """Find discovered candidates that don't match gold labels.
+
+    These false positives are strong hard negatives for Module D:
+    the LLM thought they existed but they're wrong.
+    """
+    if not discovered or not gold:
+        return []
+
+    negatives = []
+
+    if task_type == "ner":
+        gold_keys = {(_normalize_text(e["text"]), e["label"]) for e in gold}
+        gold_texts = {_normalize_text(e["text"]) for e in gold}
+        for d in discovered:
+            key = (_normalize_text(d["text"]), d.get("label", ""))
+            text_key = _normalize_text(d["text"])
+            if key not in gold_keys:
+                negatives.append({
+                    "text": d["text"],
+                    "label": d.get("label", ""),
+                    "negative_type": "false_positive" if text_key in gold_texts else "hallucinated",
+                    "source": "discovery",
+                })
+    else:
+        gold_keys = {
+            (_normalize_text(r["head"]), r.get("label", ""), _normalize_text(r["tail"]))
+            for r in gold
+        }
+        for d in discovered:
+            key = (_normalize_text(d["head"]), d.get("label", ""), _normalize_text(d["tail"]))
+            if key not in gold_keys:
+                negatives.append({
+                    "head": d.get("head", ""), "head_type": d.get("head_type", ""),
+                    "label": d.get("label", ""),
+                    "tail": d.get("tail", ""), "tail_type": d.get("tail_type", ""),
+                    "negative_type": "false_positive",
+                    "source": "discovery",
+                })
+
+    return negatives
+
+
 # ============================================================
 # Hard Negative Generation (Schema-aware)
 # ============================================================
@@ -347,8 +487,10 @@ def generate_schema_hard_negatives_re(
 ) -> List[Dict]:
     """Generate schema-aware hard negatives for RE.
 
-    Focus on schema-valid hard negatives: same entity pair, wrong relation
-    that still satisfies type constraints (hardest negatives).
+    Multiple strategies for diversity:
+    1. Schema-valid wrong relation: same entity pair, different valid relation
+    2. Head/tail swap: reverse the relation direction
+    3. Cross-entity pair: mix head from one relation with tail from another
     """
     all_rel_types = relation_types or set(DEFAULT_RELATION_TYPES)
     relations = sample.get("relations", [])
@@ -357,43 +499,97 @@ def generate_schema_hard_negatives_re(
         return []
 
     negatives = []
-    rel = relations[0]
+    # Sample up to 2 relations for diversity
+    sampled_rels = random.sample(relations, min(2, len(relations)))
 
-    # Strategy: schema-valid hard negative (same entity pair, different valid relation)
-    valid_wrong_rels = []
-    for r in all_rel_types - {rel["label"]}:
-        if is_schema_valid(rel["head_type"], r, rel["tail_type"], {"relation_constraints": relation_constraints}):
-            valid_wrong_rels.append(r)
+    for rel in sampled_rels:
+        strategy = random.choice(["wrong_relation", "head_tail_swap", "cross_entity"])
 
-    if valid_wrong_rels:
-        wrong_rel = random.choice(valid_wrong_rels)
-        correct_answer = linearize_relations(relations)
-        prompt = HARD_NEGATIVE_SCHEMA_PROMPTS["re"].format(
-            text=sample["text"],
-            head=rel["head"], head_type=rel["head_type"],
-            relation=wrong_rel,
-            tail=rel["tail"], tail_type=rel["tail_type"],
-            correct_answer=correct_answer,
-        )
-
-        try:
-            explanation = client.generate(prompt)
+        if strategy == "wrong_relation":
+            # Strategy 1: same entity pair, different valid relation
+            valid_wrong_rels = [
+                r for r in all_rel_types - {rel["label"]}
+                if is_schema_valid(rel["head_type"], r, rel["tail_type"], {"relation_constraints": relation_constraints})
+            ]
+            if not valid_wrong_rels:
+                continue
+            wrong_rel = random.choice(valid_wrong_rels)
             wrong_candidate = {
                 "head": rel["head"], "head_type": rel["head_type"],
                 "label": wrong_rel,
                 "tail": rel["tail"], "tail_type": rel["tail_type"],
             }
+            neg_type = "schema_valid_hard"
+
+        elif strategy == "head_tail_swap":
+            # Strategy 2: reverse direction — check if tail_type-rel-head_type is valid
+            if is_schema_valid(rel["tail_type"], rel["label"], rel["head_type"], {"relation_constraints": relation_constraints}):
+                wrong_candidate = {
+                    "head": rel["tail"], "head_type": rel["tail_type"],
+                    "label": rel["label"],
+                    "tail": rel["head"], "tail_type": rel["head_type"],
+                }
+                wrong_rel = rel["label"]
+                neg_type = "head_tail_swap"
+            else:
+                # Swap + different relation
+                swap_valid = [
+                    r for r in all_rel_types
+                    if is_schema_valid(rel["tail_type"], r, rel["head_type"], {"relation_constraints": relation_constraints})
+                ]
+                if not swap_valid:
+                    continue
+                wrong_rel = random.choice(swap_valid)
+                wrong_candidate = {
+                    "head": rel["tail"], "head_type": rel["tail_type"],
+                    "label": wrong_rel,
+                    "tail": rel["head"], "tail_type": rel["head_type"],
+                }
+                neg_type = "head_tail_swap"
+
+        else:
+            # Strategy 3: cross-entity — head from one relation, tail from another
+            other_rels = [r for r in relations if r != rel]
+            if not other_rels:
+                continue
+            other = random.choice(other_rels)
+            # Pick a valid relation for this cross pair
+            cross_valid = [
+                r for r in all_rel_types
+                if is_schema_valid(rel["head_type"], r, other["tail_type"], {"relation_constraints": relation_constraints})
+            ]
+            if not cross_valid:
+                continue
+            wrong_rel = random.choice(cross_valid)
+            wrong_candidate = {
+                "head": rel["head"], "head_type": rel["head_type"],
+                "label": wrong_rel,
+                "tail": other["tail"], "tail_type": other["tail_type"],
+            }
+            neg_type = "cross_entity"
+
+        correct_answer = linearize_relations(relations)
+        prompt = HARD_NEGATIVE_SCHEMA_PROMPTS["re"].format(
+            text=sample["text"],
+            head=wrong_candidate["head"], head_type=wrong_candidate["head_type"],
+            relation=wrong_candidate["label"],
+            tail=wrong_candidate["tail"], tail_type=wrong_candidate["tail_type"],
+            correct_answer=correct_answer,
+        )
+
+        try:
+            explanation = client.generate(prompt)
             neg = {
                 "text": sample["text"],
                 "task_type": "re",
                 "forward_reasoning": explanation,
                 "negative_candidate": wrong_candidate,
-                "negative_type": "schema_valid_hard",
+                "negative_type": neg_type,
                 "is_hard_negative": True,
                 "is_consistent": False,
                 "verify_input": (
-                    f"text: {sample['text']}\n[CANDIDATE] [H] {rel['head']} [T] {rel['head_type']} "
-                    f"[R] {wrong_rel} [O] {rel['tail']} [T] {rel['tail_type']}"
+                    f"text: {sample['text']}\n[CANDIDATE] [H] {wrong_candidate['head']} [T] {wrong_candidate['head_type']} "
+                    f"[R] {wrong_candidate['label']} [O] {wrong_candidate['tail']} [T] {wrong_candidate['tail_type']}"
                 ),
                 "verify_target": f"[SUPPORTED] No [EVIDENCE] not supported [ERROR_TYPE] wrong_relation",
             }
@@ -448,6 +644,10 @@ def _build_verify_examples(
 ) -> List[Dict]:
     """Parse batch verification output into per-candidate verify examples.
 
+    Uses block-based parsing: splits verification text by [ENTITY] or [HEAD] tags,
+    then matches each block to a candidate by entity text/type or head/rel/tail.
+    Falls back to sequential alignment if block matching fails.
+
     Each example: verify_input = text + candidate, verify_target = [SUPPORTED] Yes/No + [EVIDENCE] + [ERROR_TYPE]
     """
     def _extract_tag(text, tag):
@@ -455,24 +655,108 @@ def _build_verify_examples(
             rf'\[{tag}\]\s*(.*?)(?=\n\[|$)', text, re.IGNORECASE | re.DOTALL
         )]
 
+    if not candidate_meta:
+        return []
+
+    text = sample["text"]
+    examples = []
+
+    # Block-based parsing: split verification text by candidate blocks
+    if task_type == "ner":
+        blocks = re.split(r'(?=\[ENTITY\])', verification_text)
+        blocks = [b.strip() for b in blocks if b.strip() and '[ENTITY]' in b]
+    else:
+        blocks = re.split(r'(?=\[HEAD\])', verification_text)
+        blocks = [b.strip() for b in blocks if b.strip() and '[HEAD]' in b]
+
+    # Try block-based matching first
+    if len(blocks) >= len(candidate_meta):
+        matched_indices = set()
+        for meta in candidate_meta:
+            cand = meta.get("candidate", {})
+            matched_block = None
+
+            if task_type == "ner":
+                cand_text = cand.get("text", "").strip().lower()
+                cand_label = cand.get("label", "").strip().lower()
+                for j, block in enumerate(blocks):
+                    if j in matched_indices:
+                        continue
+                    block_text_match = re.search(r'\[ENTITY\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+                    block_type_match = re.search(r'\[TYPE\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+                    if block_text_match and block_type_match:
+                        bt = block_text_match.group(1).strip().lower()
+                        bl = block_type_match.group(1).strip().lower()
+                        if bt == cand_text and bl == cand_label:
+                            matched_block = block
+                            matched_indices.add(j)
+                            break
+            else:
+                head = cand.get("head", "").strip().lower()
+                rel = cand.get("label", "").strip().lower()
+                tail = cand.get("tail", "").strip().lower()
+                for j, block in enumerate(blocks):
+                    if j in matched_indices:
+                        continue
+                    block_head = re.search(r'\[HEAD\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+                    block_rel = re.search(r'\[RELATION\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+                    block_tail = re.search(r'\[TAIL\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+                    if block_head and block_rel and block_tail:
+                        bh = block_head.group(1).strip().lower()
+                        br = block_rel.group(1).strip().lower()
+                        bt = block_tail.group(1).strip().lower()
+                        if bh == head and br == rel and bt == tail:
+                            matched_block = block
+                            matched_indices.add(j)
+                            break
+
+            if matched_block:
+                supp = _extract_tag(matched_block, "SUPPORTED")
+                evi = _extract_tag(matched_block, "EVIDENCE")
+                err = _extract_tag(matched_block, "ERROR_TYPE")
+                is_supported = supp[0].strip().lower() == "yes" if supp else False
+                evidence = evi[0].strip() if evi else ""
+                error_type = err[0].strip() if err else ("none" if is_supported else "unknown")
+            else:
+                # No matching block found — use expected label as fallback
+                is_supported = meta.get("expected", "yes").lower() == "yes"
+                evidence = ""
+                error_type = "none" if is_supported else "unknown"
+
+            cand = meta.get("candidate", {})
+            if task_type == "ner":
+                cand_str = f"[E] {cand.get('text', '')} [T] {cand.get('label', '')}"
+            else:
+                cand_str = (
+                    f"[H] {cand.get('head', '')} [T] {cand.get('head_type', '')} "
+                    f"[R] {cand.get('label', '')} [O] {cand.get('tail', '')} [T] {cand.get('tail_type', '')}"
+                )
+
+            verify_input = f"text: {text}\n[CANDIDATE] {cand_str}"
+            verify_target = f"[SUPPORTED] {'Yes' if is_supported else 'No'} [EVIDENCE] {evidence} [ERROR_TYPE] {error_type}"
+
+            examples.append({
+                "verify_input": verify_input,
+                "verify_target": verify_target,
+                "is_supported": is_supported,
+                "is_negative": meta.get("is_negative", False),
+                "negative_type": meta.get("negative_type", ""),
+                "expected": meta.get("expected", "yes"),
+            })
+        return examples
+
+    # Fallback: sequential alignment (original behavior)
     supported_tags = _extract_tag(verification_text, "SUPPORTED")
     evidence_spans = _extract_tag(verification_text, "EVIDENCE")
     error_types = _extract_tag(verification_text, "ERROR_TYPE")
 
-    if not candidate_meta:
-        return []
-
-    examples = []
-    text = sample["text"]
     total = min(len(supported_tags), len(candidate_meta))
-
     for i in range(total):
         meta = candidate_meta[i]
         is_supported = supported_tags[i].strip().lower() == "yes"
         evidence = evidence_spans[i].strip() if i < len(evidence_spans) else ""
         error_type = error_types[i].strip() if i < len(error_types) else ("none" if is_supported else "unknown")
 
-        # Build candidate string from the actual candidate stored in meta
         cand = meta.get("candidate", {})
         if task_type == "ner":
             cand_str = f"[E] {cand.get('text', '')} [T] {cand.get('label', '')}"
@@ -586,6 +870,20 @@ def augment_one_task_with_multi_teachers(
         relation_constraints=relation_constraints,
     )
 
+    # Module D extension: Candidate Discovery — generate candidates without gold labels
+    # Discovered false positives become additional hard negatives for contrastive learning
+    discovery_client = teachers[0] if teachers else None
+    if discovery_client:
+        _, discovered = generate_discovered_candidates(discovery_client, sample, task_type, schema=schema)
+        gold_items = sample.get("entities", []) if task_type == "ner" else sample.get("relations", [])
+        fp_negatives = find_false_positive_negatives(discovered, gold_items, task_type)
+        for fp in fp_negatives:
+            purified["contrastive_candidates"].append({
+                "positive": None,
+                "negative": fp,
+                "source": "discovery_false_positive",
+            })
+
     # Build result
     result = dict(sample)
     result["task_type"] = task_type
@@ -661,7 +959,19 @@ def augment_sample_for_task(
         "verification": verification["verification_text"],
     }]
     result["purified_evidence"] = schema_evidence
-    result["contrastive_candidates"] = []
+
+    # Candidate Discovery: generate candidates without gold, find false positives
+    contrastive_candidates = []
+    _, discovered = generate_discovered_candidates(client, sample, task_type, schema=schema)
+    gold_items = sample.get("entities", []) if task_type == "ner" else sample.get("relations", [])
+    fp_negatives = find_false_positive_negatives(discovered, gold_items, task_type)
+    for fp in fp_negatives:
+        contrastive_candidates.append({
+            "positive": None,
+            "negative": fp,
+            "source": "discovery_false_positive",
+        })
+    result["contrastive_candidates"] = contrastive_candidates
 
     return result, hard_negatives
 

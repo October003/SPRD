@@ -1216,6 +1216,7 @@ class SPRDTrainer(CausalLMTrainer):
 
         Same text + candidate pair: positive (supported) vs negative (unsupported).
         L_rank = max(0, margin - s_pos + s_neg) where s = -loss.
+        Uses QualityScorer to weight negative by IE-specific quality signals.
         """
         pos_inputs = inputs["cl_cand_pos"]
         neg_inputs = inputs["cl_cand_neg"]
@@ -1234,9 +1235,26 @@ class SPRDTrainer(CausalLMTrainer):
         gc.collect()
         torch.cuda.empty_cache()
 
+        # Quality scoring: decode neg labels to get the verification target text,
+        # score it with QualityScorer for loss-based quality weighting
+        quality_scores = None
+        try:
+            neg_labels = neg_inputs.get("labels")
+            if neg_labels is not None:
+                # Decode the first non-masked label sequence
+                for i in range(neg_labels.size(0)):
+                    valid = neg_labels[i][neg_labels[i] != -100]
+                    if valid.numel() > 0:
+                        neg_text = self._tok.decode(valid, skip_special_tokens=True)
+                        q_score = self.quality_scorer.score(neg_text)
+                        quality_scores = torch.tensor([q_score], device=neg_loss.device)
+                        break
+        except Exception:
+            pass
+
         return compute_contrastive_loss(
             pos_loss, neg_loss.unsqueeze(0),
-            quality_scores=None,
+            quality_scores=quality_scores,
             margin=self.contrastive_margin
         )
 

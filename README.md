@@ -25,7 +25,7 @@
 | 通用 CoT 不适合 IE | CoT 关注推理过程，IE 需要 span 边界和 schema 合法性 | Module A: IE-specific evidence |
 | LLM 生成的证据可能有错 | 幻觉实体、边界模糊、schema 违反 | Module B: 判别式验证 |
 | 单教师证据质量不稳定 | 不同 LLM 对同一文本的判断可能冲突 | Module C: 多教师净化（可选） |
-| RE 需要更强的判别能力 | 正确/错误关系的区别微妙 | Module D: Schema-valid hard negatives |
+| RE 需要更强的判别能力 | 正确/错误关系的区别微妙 | Module D: Schema-valid hard negatives + Candidate-level Contrastive |
 
 ---
 
@@ -47,16 +47,17 @@
 │       │                                                          │
 │       ├──→ Module B: Discriminative Verification (← RevThink)    │
 │       │    判别式验证: 候选是否被原文支持?                         │
-│       │    [SUPPORTED] Yes/No + [ERROR_TYPE]                     │
+│       │    [SUPPORTED] Yes/No + [EVIDENCE] + [ERROR_TYPE]        │
 │       │                                                          │
 │       ├──→ Module C: Schema-aware Purification (可选)             │
-│       │    多教师候选 → 四层净化                                  │
+│       │    多教师候选 → 四层净化 → purified evidence              │
 │       │    (← Knowledge Purification)                            │
 │       │                                                          │
-│       └──→ Module D: Hard Negative Generation (← QCRD)           │
-│            Schema-valid hard negatives for RE                     │
+│       └──→ Module D: Hard Negative + Candidate Contrastive       │
+│            Schema-valid hard negatives + teacher conflicts        │
+│            Candidate-level pairwise ranking (← QCRD)             │
 │                                                                  │
-│  输出: 净化证据 + 验证结果 + hard negatives                       │
+│  输出: 净化证据 + 验证结果 + hard negatives + contrastive pairs   │
 └───────────────────────────────┬─────────────────────────────────┘
                                 │
                                 ▼
@@ -73,7 +74,9 @@
 │        + 0.15·L_contrastive                                      │
 │                                                                  │
 │  Hard negatives: 隔离，不进入主任务 CE loss                       │
-│  Contrastive: 仅 RE，自对抗 (早期快照高温采样) + ranking loss     │
+│  Verify: verify_ner / verify_re 分别使用对应 gamma 权重           │
+│  Contrastive: RE 两级 — rationale-level (自对抗) + candidate-level│
+│               (teacher conflict pairs, pos/neg 分离输入)          │
 └───────────────────────────────┬─────────────────────────────────┘
                                 │
                                 ▼
@@ -83,12 +86,18 @@
 │  测试时只输出实体和关系，不输出 evidence/rationale                │
 │  输入文本 ──→ NER 模型 ──→ 实体列表                              │
 │  输入文本 + 实体列表 ──→ RE 模型 ──→ 关系三元组                   │
+│  (evaluate.py 自动检测 LoRA adapter 并加载 base model)            │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
 ### 3.1 Module A: Schema-aware Evidence Distillation
 
 > 来源: [Distilling Step-by-Step](https://arxiv.org/abs/2305.02301)，但将泛化 CoT 改造为 IE-specific 证据。
+
+**论文迁移**:
+- Distilling Step-by-Step 的核心是 `label prediction + rationale generation` 多任务训练
+- SPRD 将 rationale 改造为 schema-aware evidence，推理时不需要 evidence
+- 任务: `predict_*` (主任务) + `explain_*` (evidence 生成) + `forward_*` (前向推理)
 
 **NER 证据格式:**
 ```
@@ -108,19 +117,41 @@
 [EVIDENCE_SENTENCE] 晋谷21号采用杂交育种方法选育而成
 [TRIGGER] 采用
 [SCHEMA] VAR-USE-BM: 品种采用育种方法
+[HEAD_ROLE] 品种
+[TAIL_ROLE] 育种方法
 ```
+
+**实现要点**:
+- Schema 动态注入: `format_relation_schema(schema)` + `format_entity_types(schema)`
+- 证据解析: `parse_evidence_entities()` / `parse_evidence_relations()` 使用 block-splitting 正确提取所有辅助字段
+- Purified evidence 保留 teacher 生成的 evidence/trigger/role，不退化为模板
 
 ### 3.2 Module B: Discriminative Verification
 
 > 来源: [RevThink](https://arxiv.org/abs/2411.19865) 的反向验证思想，但改为判别式验证（不生成新文本）。
 
+**论文迁移**:
+- RevThink 原始方法: `Q→Rf, Q→Qb, Qb→Rb` 多任务训练
+- SPRD 迁移为: `text + candidate → supported/unsupported + evidence + error_type`
+- 这是 IE 版本的反向一致性验证
+
 ```
-原始文本 + 候选(含正确+错误) ──→ LLM 判断每个候选 ──→ supported/unsupported + error_type
+原始文本 + 候选(含正确+错误) ──→ LLM 判断每个候选 ──→ [SUPPORTED] Yes/No + [EVIDENCE] + [ERROR_TYPE]
 ```
+
+**验证输出解析**: 使用 `re.DOTALL` + `\n\[` lookahead 确保多行 evidence 正确提取。
+
+**verify 权重区分**:
+- `verify_ner`: 使用 `ner_gamma` (0.05)
+- `verify_re`: 使用 `re_gamma` (0.10)
 
 ### 3.3 Module C: Schema-aware Multi-teacher Purification
 
 > 来源: [Knowledge Purification](https://arxiv.org/abs/2602.01064)，多教师输出 + 四层净化 + hard/soft 分层评分。
+
+**论文迁移**:
+- Knowledge Purification 核心: 多个 teacher rationales 合成一个 purified rationale 再蒸馏
+- SPRD 迁移为: 多教师 IE evidence/candidates → schema-aware purification → consolidated supervision
 
 **核心思想**: 多个教师独立生成 evidence 和 verification，Module C 将它们净化为一份 consolidated supervision 再蒸馏给学生。
 
@@ -142,9 +173,17 @@
 Single Teacher → Multi-sample (同模型不同温度) → Multi-teacher Raw → Multi-teacher Purified
 ```
 
+**多教师安全保障**: `multi_teacher` 模式强制要求至少 2 个可用 teacher API，避免静默退化为单教师。
+
 ### 3.4 Module D: Quality-guided Contrastive RE Learning
 
-> 来源: [QCRD](https://arxiv.org/abs/2405.13014)，但做三个改进: RE 聚焦、schema-aware negatives、pairwise ranking。
+> 来源: [QCRD](https://arxiv.org/abs/2405.13014)，但做三个改进: RE 聚焦、schema-aware negatives、candidate-level pairwise ranking。
+
+**论文迁移**:
+- QCRD 核心: positive/negative rationale + self-adversarial negatives + quality-guided contrastive
+- SPRD 迁移为两级对比学习:
+  1. **Rationale-level**: text → forward_reasoning，自对抗快照高温采样
+  2. **Candidate-level**: text + candidate → supported/unsupported，teacher conflict pairs
 
 **负样本分类**（三类）:
 
@@ -154,10 +193,14 @@ Single Teacher → Multi-sample (同模型不同温度) → Multi-teacher Raw �
 | Schema-valid unsupported | 类型组合合法，但文本不支持 | VAR-HAS-抗倒伏，但文本未说该品种有此性状 | 证据判别学习 |
 | Teacher conflict | 多教师对同一 span/pair 给出不同标签 | 教师 A: TRT，教师 B: ABS | 易混标签区分 |
 
-**对比学习重点**: 第 2、3 类（schema-valid unsupported + teacher conflict），因为:
-- Schema-invalid 可通过规则过滤
-- Schema-valid unsupported 需要语义判别能力，是 RE 核心难点
-- Teacher conflict 是多教师特有的高质量 hard negative
+**Candidate-level Contrastive** (QCRD IE 迁移):
+```
+Positive: text + correct_candidate → [SUPPORTED] Yes
+Negative: text + wrong_candidate   → [SUPPORTED] No
+L_rank = max(0, margin - s_pos + s_neg)
+```
+
+正负样本使用**不同的 candidate input**（不同关系），而非仅在 target 端区分。
 
 **损失函数**: Pairwise ranking:
 ```
@@ -181,6 +224,7 @@ L_contrastive = max(0, margin - s_pos + s_neg)
   → purified_evidence 作为 explain/forward 训练目标
   → verify_examples 展开为 verify_ner / verify_re 任务
   → contrastive_candidates 用于 Module D 对比学习
+  → cl_cand_pos_input / cl_cand_neg_input 用于 candidate-level contrastive
 
 硬负样本 (is_hard_negative=True)
   → 不进入 predict/explain/forward loss
@@ -195,7 +239,8 @@ L_contrastive = max(0, margin - s_pos + s_neg)
 | `explain_ner/re` | text | purified evidence | 证据蒸馏 |
 | `forward_ner/re` | text | purified evidence | 前向推理 |
 | `verify_ner/re` | text + candidate | supported/unsupported | 候选验证 |
-| `contrastive` | text | evidence (ranking) | 对比学习 |
+| `contrastive` | text | evidence (ranking) | Rationale-level 对比学习 |
+| `candidate_contrastive` | text + candidate | supported/unsupported | Candidate-level 对比学习 |
 
 ### 数据质量过滤
 
@@ -205,6 +250,7 @@ L_contrastive = max(0, margin - s_pos + s_neg)
 | 一致性过滤 | `is_consistent=True` 才合并增强字段 | 只用验证通过的增强 |
 | 质量门槛 | `forward_reasoning` < 20 字符的跳过 | 过滤空洞/截断证据 |
 | Schema 评分 | 多教师净化用 hard/soft 分层评分 | 不因 schema 过窄误杀 |
+| SPRD 增强检查 | `sprd.enabled=true` 时 `augmented_path` 必须存在 | 避免静默退化为无增强训练 |
 
 ---
 
@@ -260,7 +306,7 @@ SPRD 完整框架实验待补充。配置: `configs/qwen7b_sprd.yaml`。
 | Evidence only | Module A | 证据质量 vs 通用 CoT |
 | + Verification | A + B | 验证是否过滤噪声 |
 | + Purification | A + B + C | 多教师净化增益 |
-| + Contrastive | A + B + C + D | Hard negative 对 RE 的帮助 |
+| + Contrastive | A + B + C + D | Hard negative + candidate contrastive 对 RE 的帮助 |
 
 ---
 
@@ -306,12 +352,13 @@ python src/augment_sprd.py \
 - `configs/schema.yaml`: 实体/关系类型定义 + `allowed_patterns`（一关系多组合）
 - `configs/teachers.yaml`: 教师池配置（多 provider / 多温度）
 - Schema 自动推导: 从 `dataset/train.json` 推导实际出现的类型组合，与 YAML 配置合并
+- 多教师安全保障: `multi_teacher` 模式强制要求至少 2 个可用 teacher API
 
 生成内容:
-- Module A: Schema-aware 结构化证据
-- Module B: 判别式验证结果（verify_examples）
+- Module A: Schema-aware 结构化证据（保留 teacher evidence/trigger/role 字段）
+- Module B: 判别式验证结果（verify_examples，使用 block-splitting 解析）
 - Module C: 多教师净化输出（purified_evidence + contrastive_candidates）
-- Module D: Schema-valid hard negatives + teacher conflict negatives
+- Module D: Schema-valid hard negatives + teacher conflict negatives + candidate-level contrastive pairs
 
 ### Step 2: SPRD 训练
 
@@ -355,17 +402,32 @@ contrastive:
   margin: 0.5
   temperature: 1.5
   sample_interval: 100
+schema:
+  config_path: configs/schema.yaml
 ```
+
+**训练安全保障**:
+- `sprd.enabled=true` 时，如果 `augmented_path` 不存在会直接报错，避免静默退化
+- `CausalLMDataCollator` 自动排除 `cl_cand_*` 等辅助字段，防止 forward 报错
+- `verify_ner` / `verify_re` 分别使用 `ner_gamma` / `re_gamma` 权重
+- Candidate-level contrastive 正负样本使用不同 candidate input
 
 ### Step 3: 评估
 
 ```bash
+# Standalone 评估 (推荐，支持 LoRA adapter)
 python src/evaluate.py \
   --model_path output_sprd/final \
   --dataset_path dataset/test.json \
   --output_path output_sprd/test_results.json \
   --pipeline_re --model_type causal
 ```
+
+**评估要点**:
+- `evaluate.py` 自动检测 LoRA adapter（`adapter_config.json`），加载 base model + PeftModel
+- CausalLM 生成后自动裁掉 prompt tokens
+- Pipeline RE 评估时输入 gold entities
+- 正式结果以 `evaluate.py` 为准，不建议使用 `trainer.evaluate(test)`
 
 ### Step 4: Baselines (可选)
 
@@ -383,7 +445,7 @@ bash run_baselines.sh  # 运行所有 baselines
 |------|------|------|
 | CROP | 作物 | 谷子 |
 | VAR | 品种 | 晋谷21 |
-| TRT | 性状 | 株高、千粒重 |
+| TRT | 表型/农艺/品质/产量/形态/抗性/生理性状 | 株高、千粒重、抗倒伏性 |
 | GST | 生育时期 | 出苗期、拔节期 |
 | GENE | 基因 | Waxy |
 | QTL | 数量性状位点 | qPH3.1 |
@@ -451,16 +513,21 @@ SPRD/
 │   ├── val.json                  # 验证集 (400 条)
 │   └── test.json                 # 测试集 (600 条)
 ├── prompts/
-│   └── schema_evidence.py        # Module A+B 提示词
+│   ├── schema_evidence.py        # Module A+B+C+D 提示词 (动态 schema 注入)
+│   ├── forward_reasoning.py      # 前向推理 prompt
+│   ├── backward_question.py      # 反向问题 prompt
+│   ├── backward_reasoning.py     # 反向推理 prompt
+│   └── consistency_check.py      # 一致性检查 prompt
 ├── src/
 │   ├── augment_sprd.py           # SPRD 数据增强 (Module A+B+C+D)
 │   ├── schema.py                 # Schema 模块 (多模式验证 + 硬/软约束)
-│   ├── teacher_clients.py        # 多教师 API 客户端
-│   ├── purification.py           # Module C: 四层净化 (硬/软评分)
-│   ├── model_utils.py            # SPRDTrainer + 对比学习
-│   ├── train.py                  # 训练脚本
-│   ├── evaluate.py               # 评估脚本
-│   └── metrics.py                # IE 指标计算
+│   ├── teacher_clients.py        # 多教师 API 客户端 (multi_teacher 至少 2 个)
+│   ├── purification.py           # Module C: 四层净化 (block-splitting 解析)
+│   ├── model_utils.py            # SPRDTrainer + 对比学习 + candidate-level contrastive
+│   ├── train.py                  # 训练脚本 (SPRD 增强检查 + task-specific 权重)
+│   ├── evaluate.py               # 评估脚本 (支持 LoRA adapter)
+│   ├── metrics.py                # IE 指标计算 (per-type + sample_id)
+│   └── utils.py                  # 工具函数
 └── scripts/
     └── augment.sh / train_combined.sh / evaluate.sh
 ```
@@ -474,7 +541,7 @@ SPRD/
 | Distilling Step-by-Step | Module A 的来源，但 SPRD 用 IE-specific evidence 替代 CoT | 核心引用 |
 | RevThink | Module B 的灵感，但 SPRD 用判别式验证替代反向文本生成 | 核心引用 |
 | Knowledge Purification | Module C 的来源，SPRD 将其改造为 schema-aware IE purification | 核心引用 |
-| QCRD | Module D 的来源，SPRD 改用 pairwise ranking + RE 聚焦 | 核心引用 |
+| QCRD | Module D 的来源，SPRD 改用 candidate-level pairwise ranking + RE 聚焦 | 核心引用 |
 | Beyond Answers / TinyLLM | 多教师蒸馏背景 | Related Work |
 | TwT | Rationale-free inference 的动机 | Related Work |
 | CODI | 隐空间蒸馏，低资源 IE 下未显示增益 | 附录或负结果 |
