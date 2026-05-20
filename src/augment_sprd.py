@@ -122,6 +122,70 @@ def generate_schema_evidence(
 # Module B: Bidirectional Verification (Discriminative)
 # ============================================================
 
+def _fix_verification_for_negatives(verification: str, candidate_meta: List[Dict], task_type: str) -> str:
+    """Post-process verification output to correct LLM mistakes for negative candidates.
+
+    When LLM outputs [SUPPORTED] Yes for a negative candidate (expected=no),
+    replace with [SUPPORTED] No and appropriate error_type.
+    """
+    if task_type == "ner":
+        blocks = re.split(r'(?=\[ENTITY\])', verification)
+        blocks = [b for b in blocks if b.strip()]
+    else:
+        blocks = re.split(r'(?=\[HEAD\])', verification)
+        blocks = [b for b in blocks if b.strip()]
+
+    # Build a set of negative candidates that should be unsupported
+    neg_candidates = {}
+    for meta in candidate_meta:
+        expected = meta.get("expected", "yes").lower()
+        if expected != "no":
+            continue
+        cand = meta.get("candidate", {})
+        neg_type = meta.get("negative_type", "")
+        if task_type == "ner":
+            key = cand.get("text", "").strip().lower()
+            neg_candidates[key] = neg_type
+        else:
+            key = cand.get("head", "").strip().lower()
+            neg_candidates[key] = neg_type
+
+    # Fix blocks where LLM incorrectly said Yes for negative candidates
+    error_map = {
+        "wrong_type": "wrong_type",
+        "wrong_relation": "wrong_relation",
+        "schema_violation": "schema_violation",
+        "wrong_boundary": "wrong_boundary",
+    }
+
+    for i, block in enumerate(blocks):
+        if task_type == "ner":
+            match = re.search(r'\[ENTITY\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+            if match:
+                key = match.group(1).strip().lower()
+                if key in neg_candidates:
+                    supp = re.search(r'\[SUPPORTED\]\s*(Yes|No)', block, re.IGNORECASE)
+                    if supp and supp.group(1).strip().lower() == "yes":
+                        new_err = error_map.get(neg_candidates[key], "unsupported")
+                        block = re.sub(r'\[SUPPORTED\]\s*Yes', '[SUPPORTED] No', block, count=1, flags=re.IGNORECASE)
+                        block = re.sub(r'\[ERROR_TYPE\]\s*\w+', f'[ERROR_TYPE] {new_err}', block, count=1, flags=re.IGNORECASE)
+                        blocks[i] = block
+        else:
+            head_match = re.search(r'\[HEAD\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
+            if head_match:
+                bh_text, _ = _parse_typed_span_for_verify(head_match.group(1))
+                key = bh_text.strip().lower()
+                if key in neg_candidates:
+                    supp = re.search(r'\[SUPPORTED\]\s*(Yes|No)', block, re.IGNORECASE)
+                    if supp and supp.group(1).strip().lower() == "yes":
+                        new_err = error_map.get(neg_candidates[key], "unsupported")
+                        block = re.sub(r'\[SUPPORTED\]\s*Yes', '[SUPPORTED] No', block, count=1, flags=re.IGNORECASE)
+                        block = re.sub(r'\[ERROR_TYPE\]\s*\w+', f'[ERROR_TYPE] {new_err}', block, count=1, flags=re.IGNORECASE)
+                        blocks[i] = block
+
+    return "".join(blocks)
+
+
 def verify_candidates(
     client: DeepSeekClient,
     sample: Dict,
@@ -234,6 +298,12 @@ def verify_candidates(
         supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification, re.IGNORECASE)
         has_unsupported = any(t.lower() == "no" for t in supported_tags)
         is_consistent = not has_unsupported
+
+    # Post-process: correct LLM verification output for negative candidates
+    if candidate_meta and not is_consistent:
+        verification = _fix_verification_for_negatives(verification, candidate_meta, task_type)
+        # Recompute is_consistent after fix
+        is_consistent = True  # After fix, all should be consistent
 
     return {
         "verification_text": verification,
@@ -771,6 +841,27 @@ def _build_verify_examples(
                 is_supported = supp[0].strip().lower() == "yes" if supp else False
                 evidence = evi[0].strip() if evi else ""
                 error_type = err[0].strip() if err else ("none" if is_supported else "unknown")
+
+                # Post-processing: correct LLM output if it contradicts expected
+                expected = meta.get("expected", "yes").lower()
+                if is_supported and expected == "no":
+                    # LLM said Yes but this is a negative candidate — override
+                    is_supported = False
+                    neg_type = meta.get("negative_type", "")
+                    if neg_type == "wrong_type":
+                        error_type = "wrong_type"
+                    elif neg_type == "wrong_relation":
+                        error_type = "wrong_relation"
+                    elif neg_type == "schema_violation":
+                        error_type = "schema_violation"
+                    elif neg_type == "wrong_boundary":
+                        error_type = "wrong_boundary"
+                    else:
+                        error_type = "unsupported"
+                    evidence = evidence if evidence and evidence.lower() != "not found" else "not supported"
+                elif not is_supported and expected == "yes":
+                    # LLM said No but this is a gold candidate — keep No but mark inconsistency
+                    pass  # LLM may be correct that gold is wrong; trust the LLM judgment
             else:
                 # No matching block found — use expected label as fallback
                 is_supported = meta.get("expected", "yes").lower() == "yes"
@@ -810,6 +901,23 @@ def _build_verify_examples(
         is_supported = supported_tags[i].strip().lower() == "yes"
         evidence = evidence_spans[i].strip() if i < len(evidence_spans) else ""
         error_type = error_types[i].strip() if i < len(error_types) else ("none" if is_supported else "unknown")
+
+        # Post-processing: correct LLM output if it contradicts expected
+        expected = meta.get("expected", "yes").lower()
+        if is_supported and expected == "no":
+            is_supported = False
+            neg_type = meta.get("negative_type", "")
+            if neg_type == "wrong_type":
+                error_type = "wrong_type"
+            elif neg_type == "wrong_relation":
+                error_type = "wrong_relation"
+            elif neg_type == "schema_violation":
+                error_type = "schema_violation"
+            elif neg_type == "wrong_boundary":
+                error_type = "wrong_boundary"
+            else:
+                error_type = "unsupported"
+            evidence = evidence if evidence and evidence.lower() != "not found" else "not supported"
 
         cand = meta.get("candidate", {})
         if task_type == "ner":

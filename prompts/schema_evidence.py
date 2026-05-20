@@ -137,12 +137,19 @@ Process all triples. Do NOT add or remove any triples.""",
 VERIFICATION_PROMPTS = {
     "ner": """You are an expert named entity recognizer in the agricultural/biological domain.
 
-Task: Verify whether each candidate entity annotation is supported by the text.
+Task: Verify whether each candidate entity annotation is CORRECT.
 
 Text: {text}
 
 Candidate entities to verify:
 {candidates}
+
+CRITICAL: A candidate is "supported" ONLY IF BOTH conditions are met:
+1. The entity text appears as a contiguous span in the text
+2. The entity TYPE correctly describes what that span refers to
+
+If the entity text exists in the text but the TYPE is wrong, output [SUPPORTED] No with [ERROR_TYPE] wrong_type.
+If the entity text does not appear in the text, output [SUPPORTED] No with [ERROR_TYPE] hallucinated.
 
 For EACH candidate, determine if it is supported by the text and output in EXACTLY this format:
 
@@ -156,7 +163,7 @@ Process all candidates.""",
 
     "re": """You are an expert relation extractor in the agricultural/biological domain.
 
-Task: Verify whether each candidate relation triple is supported by the text.
+Task: Verify whether each candidate relation triple is CORRECT.
 
 Text: {text}
 
@@ -165,6 +172,16 @@ Candidate triples to verify:
 
 ALLOWED relation types and schema constraints:
 {schema_description}
+
+CRITICAL: A candidate triple is "supported" ONLY IF ALL conditions are met:
+1. Both head and tail entities appear in the text
+2. The text explicitly states a relationship between them
+3. The RELATION TYPE correctly describes the actual relationship in the text
+4. The entity types (head_type, tail_type) satisfy the schema constraints
+
+If the entities exist but the relation type is wrong, output [SUPPORTED] No with [ERROR_TYPE] wrong_relation.
+If the entity type combination violates schema, output [SUPPORTED] No with [ERROR_TYPE] schema_violation.
+If the text does not state this relationship, output [SUPPORTED] No with [ERROR_TYPE] unsupported.
 
 For EACH candidate triple, determine if it is supported by the text and output in EXACTLY this format:
 
