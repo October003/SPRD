@@ -137,7 +137,19 @@ def compute_re_contrastive_loss(
 
 
 class CausalLMDataCollator:
-    """Data collator for CausalLM models with multi-task support."""
+    """Data collator for CausalLM models with multi-task support.
+
+    SPRD notes:
+    - Auxiliary groups are kept aligned with the original batch by inserting
+      one-token all-masked dummy examples for samples that do not have that
+      auxiliary task. This makes per-task slicing in SPRDTrainer safe.
+    - Candidate-level contrastive pairs are collated only when both pos and neg
+      sides exist; they are not sliced by task_type later.
+    - Non-model metadata is preserved at the top level and never passed to the
+      model forward call.
+    """
+
+    MODEL_KEYS = ("input_ids", "attention_mask", "labels")
 
     def __init__(self, tokenizer, mode: str = "combined", max_length: int = 2048):
         self.tokenizer = tokenizer
@@ -149,23 +161,85 @@ class CausalLMDataCollator:
             return self._collate_combined(features)
         return self._collate_single(features)
 
-    def _collate_single(self, features):
-        # Manual padding for CausalLM: labels have variable lengths due to input masking
-        pad_token_id = self.tokenizer.pad_token_id or 0
+    def _pad_token_id(self) -> int:
+        return self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
 
-        # Find max length for each field in this batch
-        keys = features[0].keys()
+    @staticmethod
+    def _is_sequence(value) -> bool:
+        return isinstance(value, (list, tuple)) and not isinstance(value, (str, bytes))
+
+    def _dummy_feature(self) -> Dict[str, List[int]]:
+        pad = self._pad_token_id()
+        return {
+            "input_ids": [pad],
+            "attention_mask": [0],
+            "labels": [-100],
+        }
+
+    def _to_model_feature(self, f: Dict, prefix: str = "") -> Optional[Dict[str, List[int]]]:
+        """Build a model feature from either direct fields or prefixed fields.
+
+        prefix examples:
+          ""       -> input_ids / attention_mask / labels
+          "expl_"  -> expl_input_ids / expl_attention_mask / expl_labels
+          "cl_pos_" -> cl_pos_input_ids / cl_pos_attention_mask / cl_pos_labels
+        """
+        def get(name: str):
+            return f.get(f"{prefix}{name}" if prefix else name)
+
+        input_ids = get("input_ids")
+        attention_mask = get("attention_mask")
+        labels = get("labels")
+
+        if input_ids is None:
+            return None
+
+        if attention_mask is None:
+            attention_mask = [1] * len(input_ids)
+        if labels is None:
+            labels = [-100] * len(input_ids)
+
+        return {
+            "input_ids": list(input_ids),
+            "attention_mask": list(attention_mask),
+            "labels": list(labels),
+        }
+
+    def _collate_single(self, features):
+        """Manual padding for CausalLM batches.
+
+        Keeps only input_ids/attention_mask/labels and ignores accidental
+        metadata columns. This prevents booleans/strings such as task_type or
+        negative_type from reaching torch.tensor().
+        """
+        if not features:
+            return {}
+
+        pad_token_id = self._pad_token_id()
+        clean_features = []
+        for f in features:
+            cf = {}
+            for key in self.MODEL_KEYS:
+                value = f.get(key)
+                if value is None:
+                    value = self._dummy_feature()[key]
+                if not self._is_sequence(value):
+                    value = [value]
+                cf[key] = list(value)
+            clean_features.append(cf)
+
         max_lens = {}
-        for key in keys:
-            max_lens[key] = max(len(f[key]) for f in features)
+        for key in self.MODEL_KEYS:
+            max_len = max(len(f[key]) for f in clean_features)
             if self.max_length:
-                max_lens[key] = min(max_lens[key], self.max_length)
+                max_len = min(max_len, self.max_length)
+            max_lens[key] = max_len
 
         batch = {}
-        for key in keys:
+        for key in self.MODEL_KEYS:
             pad_value = -100 if key == "labels" else (pad_token_id if key == "input_ids" else 0)
             padded = []
-            for f in features:
+            for f in clean_features:
                 seq = f[key][:max_lens[key]]
                 if len(seq) < max_lens[key]:
                     seq = seq + [pad_value] * (max_lens[key] - len(seq))
@@ -173,146 +247,75 @@ class CausalLMDataCollator:
             batch[key] = torch.tensor(padded, dtype=torch.long)
         return batch
 
+    def _aligned_group(self, features: List[Dict], prefix: str) -> Optional[Dict[str, torch.Tensor]]:
+        """Collate a prefixed auxiliary group while preserving batch alignment."""
+        if not any(f.get(f"{prefix}input_ids") is not None for f in features):
+            return None
+
+        group = []
+        for f in features:
+            item = self._to_model_feature(f, prefix=prefix)
+            group.append(item if item is not None else self._dummy_feature())
+        return self._collate_single(group)
+
     def _collate_combined(self, features):
         result = {}
-        # Preserve task_type for task-specific loss weighting (not passed to model)
-        if "task_type" in features[0]:
-            result["task_type"] = [f["task_type"] for f in features]
-        # pred group - exclude all auxiliary task fields
+
+        # Preserve metadata for trainer-side routing. These are not model inputs.
+        result["task_type"] = [f.get("task_type", "") for f in features]
+        if any("is_hard_negative" in f for f in features):
+            result["is_hard_negative"] = [bool(f.get("is_hard_negative", False)) for f in features]
+        if any("negative_type" in f for f in features):
+            result["negative_type"] = [f.get("negative_type", "") for f in features]
+
+        # Main prediction group. Keep only model fields.
         pred_features = []
         for f in features:
-            pf = {k: v for k, v in f.items() if not k.startswith(("expl_", "fr_", "br_", "vr_", "cl_pos_", "cl_neg_", "cl_cand_", "codi_student_", "task_type"))}
-            pred_features.append(pf)
+            item = self._to_model_feature(f, prefix="")
+            pred_features.append(item if item is not None else self._dummy_feature())
         result["pred"] = self._collate_single(pred_features)
 
-        # expl group
-        if any("expl_input_ids" in f for f in features):
-            expl_features = []
-            for f in features:
-                ef = {
-                    "input_ids": f.get("expl_input_ids"),
-                    "attention_mask": f.get("expl_attention_mask"),
-                    "labels": f.get("expl_labels"),
-                }
-                if ef["input_ids"] is not None:
-                    expl_features.append(ef)
-            if expl_features:
-                result["expl"] = self._collate_single(expl_features)
+        # Aligned auxiliary groups. Missing examples get all -100 labels.
+        for prefix, out_key in [
+            ("expl_", "expl"),
+            ("fr_", "fr"),
+            ("br_", "br"),
+            ("vr_", "vr"),
+            ("cl_pos_", "cl_pos"),
+            ("codi_student_", "codi_student"),
+        ]:
+            group = self._aligned_group(features, prefix)
+            if group is not None:
+                result[out_key] = group
 
-        # fr group
-        if any("fr_input_ids" in f for f in features):
-            fr_features = []
-            for f in features:
-                ef = {
-                    "input_ids": f.get("fr_input_ids"),
-                    "attention_mask": f.get("fr_attention_mask"),
-                    "labels": f.get("fr_labels"),
-                }
-                if ef["input_ids"] is not None:
-                    fr_features.append(ef)
-            if fr_features:
-                result["fr"] = self._collate_single(fr_features)
+        # Self-adversarial contrastive negative group uses flat keys for backward
+        # compatibility with the existing trainer implementation.
+        cl_neg = self._aligned_group(features, "cl_neg_")
+        if cl_neg is not None:
+            result["cl_neg_input_ids"] = cl_neg["input_ids"]
+            result["cl_neg_attention_mask"] = cl_neg["attention_mask"]
+            result["cl_neg_labels"] = cl_neg["labels"]
 
-        # br group
-        if any("br_input_ids" in f for f in features):
-            br_features = []
-            for f in features:
-                ef = {
-                    "input_ids": f.get("br_input_ids"),
-                    "attention_mask": f.get("br_attention_mask"),
-                    "labels": f.get("br_labels"),
-                }
-                if ef["input_ids"] is not None:
-                    br_features.append(ef)
-            if br_features:
-                result["br"] = self._collate_single(br_features)
+        # Candidate-level contrastive pairs. Keep only complete pos/neg pairs.
+        cl_cand_pos_features = []
+        cl_cand_neg_features = []
+        cl_cand_quality = []
+        cl_cand_task_type = []
+        for f in features:
+            pos = self._to_model_feature(f, prefix="cl_cand_pos_")
+            neg = self._to_model_feature(f, prefix="cl_cand_neg_")
+            if pos is None or neg is None:
+                continue
+            cl_cand_pos_features.append(pos)
+            cl_cand_neg_features.append(neg)
+            cl_cand_quality.append(float(f.get("cl_cand_quality", 1.0)))
+            cl_cand_task_type.append(f.get("task_type", ""))
 
-        # vr group (verify task - Module B)
-        if any("vr_input_ids" in f for f in features):
-            vr_features = []
-            for f in features:
-                ef = {
-                    "input_ids": f.get("vr_input_ids"),
-                    "attention_mask": f.get("vr_attention_mask"),
-                    "labels": f.get("vr_labels"),
-                }
-                if ef["input_ids"] is not None:
-                    vr_features.append(ef)
-            if vr_features:
-                result["vr"] = self._collate_single(vr_features)
-
-        # contrastive positive group
-        if any("cl_pos_input_ids" in f for f in features):
-            cl_pos_features = []
-            for f in features:
-                ef = {
-                    "input_ids": f.get("cl_pos_input_ids"),
-                    "attention_mask": f.get("cl_pos_attention_mask"),
-                    "labels": f.get("cl_pos_labels"),
-                }
-                if ef["input_ids"] is not None:
-                    cl_pos_features.append(ef)
-            if cl_pos_features:
-                result["cl_pos"] = self._collate_single(cl_pos_features)
-
-        # contrastive negative group (for self-adversarial generation)
-        if any("cl_neg_input_ids" in f for f in features):
-            cl_neg_features = []
-            for f in features:
-                ef = {
-                    "input_ids": f.get("cl_neg_input_ids"),
-                    "attention_mask": f.get("cl_neg_attention_mask"),
-                    "labels": f.get("cl_neg_labels"),
-                }
-                if ef["input_ids"] is not None:
-                    cl_neg_features.append(ef)
-            if cl_neg_features:
-                neg_batch = self._collate_single(cl_neg_features)
-                result["cl_neg_input_ids"] = neg_batch["input_ids"]
-                result["cl_neg_attention_mask"] = neg_batch["attention_mask"]
-                result["cl_neg_labels"] = neg_batch["labels"]
-
-        # Candidate-level contrastive group (QCRD migration)
-        if any("cl_cand_pos_input_ids" in f for f in features):
-            cl_cand_pos_features = []
-            cl_cand_neg_features = []
-            for f in features:
-                pos_ef = {
-                    "input_ids": f.get("cl_cand_pos_input_ids"),
-                    "attention_mask": f.get("cl_cand_pos_attention_mask"),
-                    "labels": f.get("cl_cand_pos_labels"),
-                }
-                neg_ef = {
-                    "input_ids": f.get("cl_cand_neg_input_ids"),
-                    "attention_mask": f.get("cl_cand_neg_attention_mask"),
-                    "labels": f.get("cl_cand_neg_labels"),
-                }
-                if pos_ef["input_ids"] is not None:
-                    cl_cand_pos_features.append(pos_ef)
-                if neg_ef["input_ids"] is not None:
-                    cl_cand_neg_features.append(neg_ef)
-            if cl_cand_pos_features:
-                result["cl_cand_pos"] = self._collate_single(cl_cand_pos_features)
-            if cl_cand_neg_features:
-                result["cl_cand_neg"] = self._collate_single(cl_cand_neg_features)
-            # P1-5: pass quality scores as tensor
-            cl_cand_quality = [f.get("cl_cand_quality", 1.0) for f in features if f.get("cl_cand_pos_input_ids") is not None]
-            if cl_cand_quality:
-                result["cl_cand_quality"] = torch.tensor(cl_cand_quality, dtype=torch.float)
-
-        # CODI student group
-        if any("codi_student_input_ids" in f for f in features):
-            codi_features = []
-            for f in features:
-                ef = {
-                    "input_ids": f.get("codi_student_input_ids"),
-                    "attention_mask": f.get("codi_student_attention_mask"),
-                    "labels": f.get("codi_student_labels"),
-                }
-                if ef["input_ids"] is not None:
-                    codi_features.append(ef)
-            if codi_features:
-                result["codi_student"] = self._collate_single(codi_features)
+        if cl_cand_pos_features and cl_cand_neg_features:
+            result["cl_cand_pos"] = self._collate_single(cl_cand_pos_features)
+            result["cl_cand_neg"] = self._collate_single(cl_cand_neg_features)
+            result["cl_cand_quality"] = torch.tensor(cl_cand_quality, dtype=torch.float)
+            result["cl_cand_task_type"] = cl_cand_task_type
 
         return result
 
@@ -878,16 +881,27 @@ class CODITrainer(ContrastiveTrainer):
 class SPRDTrainer(CausalLMTrainer):
     """SPRD: Schema-aware Purified Rationale Distillation Trainer.
 
-    Key differences from ContrastiveTrainer:
-    1. Evidence as auxiliary task (Module A): structured IE evidence instead of CoT
-    2. RE-focused contrastive learning (Module D): schema-valid hard negatives
-    3. Per-task loss weights: NER (prediction-dominant) vs RE (balanced + contrastive)
-    4. Support for purified multi-teacher data (Module C)
+    Implements the SPRD training contract:
 
-    Task-specific weights are applied per-sample based on task_type in the batch:
-    - NER: L = ner_alpha·L_pred + ner_beta·L_evidence + ner_gamma·L_verify
-    - RE:  L = re_alpha·L_pred + re_beta·L_evidence + re_gamma·L_verify + contrastive_lambda·L_contrastive
+    NER:
+        L = ner_alpha * L_pred + ner_beta * L_evidence + ner_gamma * L_verify
+
+    RE:
+        L = re_alpha * L_pred + re_beta * L_evidence + re_gamma * L_verify
+            + contrastive_lambda * L_contrastive
+
+    Hard negatives:
+        Must not enter the main prediction CE loss. If an item is marked
+        is_hard_negative=True, it is routed as a verify-only example.
+
+    Candidate-level contrastive:
+        Uses different positive/negative candidate inputs:
+          text + correct_candidate -> [SUPPORTED] Yes
+          text + wrong_candidate   -> [SUPPORTED] No
+        and optimizes max(0, margin + loss_pos - loss_neg).
     """
+
+    LOSS_GROUP_KEYS = ("pred", "expl", "fr", "br", "vr")
 
     def __init__(self, contrastive_enabled=False, contrastive_lambda=0.1,
                  contrastive_margin=0.5, contrastive_temperature=1.5,
@@ -895,11 +909,12 @@ class SPRDTrainer(CausalLMTrainer):
                  ner_alpha=0.85, ner_beta=0.10, ner_gamma=0.05,
                  re_alpha=0.60, re_beta=0.20, re_gamma=0.10,
                  schema=None, **kwargs):
-        # Use RE weights as default for parent (will be overridden per-task in compute_loss)
-        kwargs['alpha'] = re_alpha
-        kwargs['beta'] = re_beta
-        kwargs['gamma'] = re_gamma
+        # Use RE weights as parent defaults; SPRD applies per-task weights below.
+        kwargs["alpha"] = re_alpha
+        kwargs["beta"] = re_beta
+        kwargs["gamma"] = re_gamma
         super().__init__(**kwargs)
+
         self.contrastive_enabled = contrastive_enabled
         self.contrastive_lambda = contrastive_lambda
         self.contrastive_margin = contrastive_margin
@@ -908,18 +923,18 @@ class SPRDTrainer(CausalLMTrainer):
         self.student_snapshots = []
         self.quality_scorer = QualityScorer(schema=schema)
 
-        # Task-specific loss weights (applied per-sample based on task_type)
         self.ner_alpha = ner_alpha
         self.ner_beta = ner_beta
         self.ner_gamma = ner_gamma
         self.re_alpha = re_alpha
         self.re_beta = re_beta
         self.re_gamma = re_gamma
-        self._task_types = None  # populated by setup_task_types()
+
+        self._task_types = None
 
     @property
     def _tok(self):
-        return self.processing_class if hasattr(self, 'processing_class') else self.tokenizer
+        return self.processing_class if hasattr(self, "processing_class") else self.tokenizer
 
     def _get_raw_model(self):
         raw_model = self.model
@@ -928,49 +943,133 @@ class SPRDTrainer(CausalLMTrainer):
         return raw_model
 
     def setup_task_types(self, train_dataset):
-        """Store task_type list from dataset for per-task loss weighting."""
+        """Store task_type list from dataset for diagnostics/backward compatibility."""
         if hasattr(train_dataset, "column_names") and "task_type" in train_dataset.column_names:
             self._task_types = train_dataset["task_type"]
 
     @staticmethod
-    def _split_batch_by_task(task_types):
-        ner_indices, re_indices, verify_ner_indices, verify_re_indices = [], [], [], []
-        for i, t in enumerate(task_types):
-            if t == "verify_ner":
+    def _normalize_task_type(task_type: Any) -> str:
+        """Map all dataset task names to a small routing vocabulary.
+
+        Supports both legacy names ("ner", "re") and SPRD names such as
+        predict_ner, explain_re, forward_ner, verify_re, candidate_contrastive.
+        """
+        t = str(task_type or "").strip().lower()
+
+        if not t:
+            return "re"  # conservative default for SPRD CausalLM path
+
+        if "verify" in t and "ner" in t:
+            return "verify_ner"
+        if "verify" in t and ("re" in t or "relation" in t):
+            return "verify_re"
+
+        if "candidate" in t or "contrastive" in t:
+            return "contrastive"
+
+        if t.endswith("_ner") or t.startswith("ner") or t == "ner" or "_ner_" in t:
+            return "ner"
+        if t.endswith("_re") or t.startswith("re") or t == "re" or "relation" in t:
+            return "re"
+
+        # Raw augmentation samples usually use task_type="ner"/"re"; unknown IE
+        # samples are routed to RE because RE is the stricter SPRD path.
+        return "re"
+
+    @staticmethod
+    def _primary_task(task_type: Any) -> str:
+        normalized = SPRDTrainer._normalize_task_type(task_type)
+        if normalized.endswith("ner") or normalized == "ner":
+            return "ner"
+        return "re"
+
+    @staticmethod
+    def _split_batch_by_task(task_types, hard_negative_flags=None):
+        """Return indices for NER, RE, verify_NER, verify_RE and contrastive-only.
+
+        Hard negatives are routed to verify-only so their target labels cannot
+        contribute to main prediction loss even if a preprocessing bug left
+        prediction labels unmasked.
+        """
+        ner_indices, re_indices = [], []
+        verify_ner_indices, verify_re_indices = [], []
+        contrastive_indices = []
+
+        hard_negative_flags = hard_negative_flags or [False] * len(task_types)
+
+        for i, raw_t in enumerate(task_types):
+            norm_t = SPRDTrainer._normalize_task_type(raw_t)
+            is_hard_negative = bool(hard_negative_flags[i]) if i < len(hard_negative_flags) else False
+
+            if norm_t == "contrastive":
+                contrastive_indices.append(i)
+                continue
+
+            if is_hard_negative:
+                if SPRDTrainer._primary_task(raw_t) == "ner":
+                    verify_ner_indices.append(i)
+                else:
+                    verify_re_indices.append(i)
+                continue
+
+            if norm_t == "verify_ner":
                 verify_ner_indices.append(i)
-            elif t == "verify_re":
+            elif norm_t == "verify_re":
                 verify_re_indices.append(i)
-            elif t == "ner":
+            elif norm_t == "ner":
                 ner_indices.append(i)
+            elif norm_t == "re":
+                re_indices.append(i)
             else:
                 re_indices.append(i)
-        return ner_indices, re_indices, verify_ner_indices, verify_re_indices
+
+        return ner_indices, re_indices, verify_ner_indices, verify_re_indices, contrastive_indices
 
     @staticmethod
     def _slice_inputs(inputs, indices):
+        """Slice a model-input dict by batch indices.
+
+        Only slices tensors/lists whose first dimension matches the original
+        batch. This protects non-aligned auxiliary objects from accidental
+        indexing.
+        """
         if not indices:
             return {}
+
         result = {}
+        max_idx = max(indices)
         for key, value in inputs.items():
             if isinstance(value, torch.Tensor):
-                result[key] = value[indices]
+                if value.dim() > 0 and value.size(0) > max_idx:
+                    result[key] = value[indices]
+                else:
+                    result[key] = value
             elif isinstance(value, (list, tuple)):
-                result[key] = [value[i] for i in indices]
+                if len(value) > max_idx:
+                    result[key] = [value[i] for i in indices]
+                else:
+                    result[key] = value
             else:
                 result[key] = value
         return result
+
+    def _sub_inputs_for_indices(self, inputs, indices):
+        """Build a subgroup batch containing only loss-relevant groups."""
+        sub_inputs = {}
+        for key in self.LOSS_GROUP_KEYS:
+            if key in inputs and isinstance(inputs[key], dict):
+                sub_inputs[key] = self._slice_inputs(inputs[key], indices)
+        return sub_inputs
 
     def _loss_with_weights(self, model, inputs, alpha, beta, gamma, return_outputs=False):
         loss = None
         pred_outputs = None
 
-        # Only compute pred loss when alpha > 0 AND batch has valid labels
         if alpha > 0 and self._has_valid_labels(inputs.get("pred")):
             pred_outputs = model(**inputs["pred"])
             pred_loss = self._reduce_loss(pred_outputs.loss)
             loss = alpha * pred_loss
 
-        # Only compute explain loss when beta > 0 AND batch has valid labels
         if beta > 0 and self._has_valid_labels(inputs.get("expl")):
             expl_outputs = model(**inputs["expl"])
             expl_loss = beta * self._reduce_loss(expl_outputs.loss)
@@ -979,9 +1078,9 @@ class SPRDTrainer(CausalLMTrainer):
             gc.collect()
             torch.cuda.empty_cache()
 
-        # Forward/backward reasoning losses — skip if all labels are -100
         reasoning_loss = None
         reasoning_count = 0
+
         if self._has_valid_labels(inputs.get("fr")):
             fr_outputs = model(**inputs["fr"])
             reasoning_loss = self._reduce_loss(fr_outputs.loss)
@@ -989,6 +1088,7 @@ class SPRDTrainer(CausalLMTrainer):
             del fr_outputs
             gc.collect()
             torch.cuda.empty_cache()
+
         if self._has_valid_labels(inputs.get("br")):
             br_outputs = model(**inputs["br"])
             br_loss = self._reduce_loss(br_outputs.loss)
@@ -1002,8 +1102,7 @@ class SPRDTrainer(CausalLMTrainer):
             reasoning_term = gamma * reasoning_loss / reasoning_count
             loss = reasoning_term if loss is None else loss + reasoning_term
 
-        # Verify task (Module B): candidate verification loss — skip if all labels are -100
-        if self._has_valid_labels(inputs.get("vr")):
+        if gamma > 0 and self._has_valid_labels(inputs.get("vr")):
             vr_outputs = model(**inputs["vr"])
             vr_loss = gamma * self._reduce_loss(vr_outputs.loss)
             loss = vr_loss if loss is None else loss + vr_loss
@@ -1016,15 +1115,76 @@ class SPRDTrainer(CausalLMTrainer):
 
         if return_outputs:
             return loss, {"pred": pred_outputs} if pred_outputs is not None else {}
+
         if pred_outputs is not None:
             del pred_outputs
             gc.collect()
             torch.cuda.empty_cache()
+
+        return loss
+
+    def _loss_combined(self, model, inputs, return_outputs=False):
+        task_types = inputs.get("task_type")
+        hard_negative_flags = inputs.get("is_hard_negative")
+
+        if not task_types:
+            return self._loss_with_weights(
+                model, inputs, self.re_alpha, self.re_beta, self.re_gamma, return_outputs
+            )
+
+        ner_idx, re_idx, verify_ner_idx, verify_re_idx, _ = self._split_batch_by_task(
+            task_types, hard_negative_flags
+        )
+
+        groups = [
+            (ner_idx, self.ner_alpha, self.ner_beta, self.ner_gamma),
+            (re_idx, self.re_alpha, self.re_beta, self.re_gamma),
+            (verify_ner_idx, 0.0, 0.0, self.ner_gamma),
+            (verify_re_idx, 0.0, 0.0, self.re_gamma),
+        ]
+
+        total = sum(len(indices) for indices, _, _, _ in groups)
+        if total == 0:
+            # Contrastive-only batch.
+            loss = torch.tensor(0.0, device=next(model.parameters()).device, requires_grad=True)
+            return (loss, {}) if return_outputs else loss
+
+        loss = None
+        pred_out = None
+
+        for indices, alpha, beta, gamma in groups:
+            if not indices:
+                continue
+
+            sub_inputs = self._sub_inputs_for_indices(inputs, indices)
+            sub_loss, sub_out = self._loss_with_weights(
+                model, sub_inputs, alpha, beta, gamma, return_outputs=True
+            )
+
+            weighted = sub_loss * (len(indices) / total)
+            loss = weighted if loss is None else loss + weighted
+
+            if pred_out is None and sub_out and sub_out.get("pred") is not None:
+                pred_out = sub_out["pred"]
+
+            del sub_loss, sub_out
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        if loss is None:
+            loss = torch.tensor(0.0, device=next(model.parameters()).device, requires_grad=True)
+
+        if return_outputs:
+            return loss, {"pred": pred_out} if pred_out is not None else {}
         return loss
 
     def _save_snapshot(self):
         raw_model = self._get_raw_model()
-        adapter_state = {k: v.cpu().clone() for k, v in raw_model.named_parameters() if v.requires_grad}
+        adapter_state = {
+            k: v.detach().cpu().clone()
+            for k, v in raw_model.named_parameters()
+            if v.requires_grad
+        }
         self.student_snapshots.append(adapter_state)
         if len(self.student_snapshots) > 2:
             self.student_snapshots.pop(0)
@@ -1037,7 +1197,11 @@ class SPRDTrainer(CausalLMTrainer):
 
         snapshot_state = self.student_snapshots[0]
         raw_model = self._get_raw_model()
-        current_state = {k: v.data.clone() for k, v in raw_model.named_parameters() if v.requires_grad}
+        current_state = {
+            k: v.data.clone()
+            for k, v in raw_model.named_parameters()
+            if v.requires_grad
+        }
 
         try:
             with torch.no_grad():
@@ -1054,7 +1218,8 @@ class SPRDTrainer(CausalLMTrainer):
                     max_new_tokens=256,
                     pad_token_id=self._tok.pad_token_id or self._tok.eos_token_id,
                 )
-        except Exception:
+        except Exception as exc:
+            logger.debug(f"SPRD self-adversarial generation failed: {exc}")
             generated = None
         finally:
             with torch.no_grad():
@@ -1064,89 +1229,30 @@ class SPRDTrainer(CausalLMTrainer):
 
         return generated
 
-    def _loss_combined(self, model, inputs, return_outputs=False):
-        """Task-specific combined loss: NER, RE, and verify tasks use different weights.
-
-        Splits the batch by task_type and applies:
-        - NER: ner_alpha·L_pred + ner_beta·L_evidence + ner_gamma·(L_forward + L_verify)
-        - RE:  re_alpha·L_pred + re_beta·L_evidence + re_gamma·(L_forward + L_verify)
-        - verify_*: gamma·L_verify (verify-only, no predict/explain)
-        """
-        # task_type stored by collator at batch level (not in model inputs)
-        task_types = inputs.get("task_type") or inputs["pred"].get("task_type")
-        if task_types is None:
-            return self._loss_with_weights(
-                model, inputs, self.re_alpha, self.re_beta, self.re_gamma, return_outputs
-            )
-
-        ner_idx, re_idx, verify_ner_idx, verify_re_idx = self._split_batch_by_task(task_types)
-        n_ner, n_re = len(ner_idx), len(re_idx)
-        n_verify_ner, n_verify_re = len(verify_ner_idx), len(verify_re_idx)
-        total = n_ner + n_re + n_verify_ner + n_verify_re
-
-        if total == 0:
-            return self._loss_with_weights(
-                model, inputs, self.re_alpha, self.re_beta, self.re_gamma, return_outputs
-            )
-
-        # Mixed batch: split by task, apply per-task weights, combine proportionally
-        loss = None
-        pred_out = None
-
-        for indices, alpha, beta, gamma in [
-            (ner_idx, self.ner_alpha, self.ner_beta, self.ner_gamma),
-            (re_idx, self.re_alpha, self.re_beta, self.re_gamma),
-            (verify_ner_idx, 0.0, 0.0, self.ner_gamma),  # NER verify: ner_gamma
-            (verify_re_idx, 0.0, 0.0, self.re_gamma),    # RE verify: re_gamma
-        ]:
-            if not indices:
-                continue
-            sub_inputs = {}
-            for key in inputs:
-                if isinstance(inputs[key], dict):
-                    sub_inputs[key] = self._slice_inputs(inputs[key], indices)
-                else:
-                    sub_inputs[key] = inputs[key]
-
-            sub_loss, sub_out = self._loss_with_weights(
-                model, sub_inputs, alpha, beta, gamma, return_outputs=True
-            )
-            weighted = sub_loss * len(indices) / total
-
-            if loss is None:
-                loss = weighted
-                if sub_out and "pred" in sub_out:
-                    pred_out = sub_out["pred"]
-            else:
-                loss = loss + weighted
-            del sub_loss, sub_out
-            gc.collect()
-            torch.cuda.empty_cache()
-
-        if return_outputs:
-            return loss, {"pred": pred_out}
-        return loss
-
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         if not self.contrastive_enabled:
             return self._loss_combined(model, inputs, return_outputs)
 
-        if self.state.global_step > 0 and self.state.global_step % self.contrastive_sample_interval == 0:
+        if (
+            self.state.global_step > 0
+            and self.contrastive_sample_interval > 0
+            and self.state.global_step % self.contrastive_sample_interval == 0
+        ):
             self._save_snapshot()
 
-        # Base loss with task-specific weights
         loss = self._loss_combined(model, inputs, return_outputs=False)
 
-        # Contrastive loss only for RE samples (Module D)
-        if self.student_snapshots and "cl_pos" in inputs:
-            task_types = inputs.get("task_type") or inputs["pred"].get("task_type")
-            has_re = any(t == "re" for t in task_types) if task_types else True
-            if has_re:
-                cl_loss = self._compute_contrastive_loss(model, inputs)
-                loss = loss + self.contrastive_lambda * cl_loss
+        task_types = inputs.get("task_type") or []
+        primary_tasks = [self._primary_task(t) for t in task_types]
+        has_re = (not primary_tasks) or any(t == "re" for t in primary_tasks)
 
-        # Candidate-level contrastive loss (QCRD migration)
-        if "cl_cand_pos" in inputs and "cl_cand_neg" in inputs:
+        # Rationale-level self-adversarial contrastive learning.
+        if self.student_snapshots and has_re and "cl_pos" in inputs:
+            cl_loss = self._compute_contrastive_loss(model, inputs)
+            loss = loss + self.contrastive_lambda * cl_loss
+
+        # Candidate-level contrastive learning from augmentation.
+        if has_re and "cl_cand_pos" in inputs and "cl_cand_neg" in inputs:
             cl_cand_loss = self._compute_candidate_contrastive_loss(model, inputs)
             loss = loss + self.contrastive_lambda * cl_cand_loss
 
@@ -1155,14 +1261,11 @@ class SPRDTrainer(CausalLMTrainer):
         return loss
 
     def _compute_contrastive_loss(self, model, inputs):
-        """Compute contrastive loss with pairwise ranking (Module D).
-
-        Uses self-adversarial negatives from early student snapshots
-        (high-temperature sampling from a frozen copy of the student at
-        an earlier training step). QualityScorer weights negatives by
-        IE-specific quality signals.
-        """
+        """Rationale-level contrastive loss with self-adversarial negatives."""
         pos_inputs = inputs["cl_pos"]
+        if not self._has_valid_labels(pos_inputs):
+            return torch.tensor(0.0, device=next(model.parameters()).device, requires_grad=True)
+
         pos_outputs = model(**pos_inputs)
         pos_loss = self._reduce_loss(pos_outputs.loss)
         del pos_outputs
@@ -1171,24 +1274,20 @@ class SPRDTrainer(CausalLMTrainer):
         neg_attention_mask = inputs.get("cl_neg_attention_mask")
         neg_labels = inputs.get("cl_neg_labels")
 
-        if neg_input_ids is None or neg_labels is None:
+        if neg_input_ids is None or neg_attention_mask is None or neg_labels is None:
             return pos_loss
 
         neg_generated = self._generate_negative(neg_input_ids, neg_attention_mask)
 
         if neg_generated is not None:
             input_len = neg_input_ids.shape[1]
-            gen_len = neg_generated.shape[1]
-
-            # Labels: mask input part, use generated tokens as targets
-            # model.forward() handles the shift internally
             neg_cl_labels = neg_generated.clone()
             neg_cl_labels[:, :input_len] = -100
 
             neg_outputs = model(
                 input_ids=neg_generated,
                 attention_mask=torch.ones_like(neg_generated),
-                labels=neg_cl_labels
+                labels=neg_cl_labels,
             )
             neg_loss = self._reduce_loss(neg_outputs.loss)
             del neg_outputs
@@ -1210,17 +1309,55 @@ class SPRDTrainer(CausalLMTrainer):
             pass
 
         return compute_contrastive_loss(
-            pos_loss, neg_loss.unsqueeze(0),
+            pos_loss,
+            neg_loss.unsqueeze(0),
             quality_scores=quality_scores,
-            margin=self.contrastive_margin
+            margin=self.contrastive_margin,
         )
 
-    def _compute_candidate_contrastive_loss(self, model, inputs):
-        """Candidate-level contrastive loss (QCRD migration).
+    def _per_sample_lm_loss(self, model, batch):
+        """Token CE loss per sample for CausalLM batches.
 
-        Same text + candidate pair: positive (supported) vs negative (unsupported).
-        L_rank = max(0, margin - s_pos + s_neg) where s = -loss.
-        Uses pre-computed quality scores from augmentation pipeline.
+        HuggingFace model outputs a batch-mean loss, which is insufficient for
+        candidate-level ranking because each positive candidate must be compared
+        with its paired negative candidate. This computes per-sample losses.
+        """
+        labels = batch.get("labels")
+        if labels is None or not (labels != -100).any().item():
+            device = next(model.parameters()).device
+            return torch.zeros(0, device=device)
+
+        outputs = model(
+            input_ids=batch["input_ids"],
+            attention_mask=batch.get("attention_mask"),
+            use_cache=False,
+        )
+        logits = outputs.logits
+
+        shift_logits = logits[:, :-1, :].contiguous()
+        shift_labels = labels[:, 1:].contiguous()
+
+        vocab_size = shift_logits.size(-1)
+        token_loss = F.cross_entropy(
+            shift_logits.view(-1, vocab_size),
+            shift_labels.view(-1),
+            ignore_index=-100,
+            reduction="none",
+        ).view(shift_labels.size())
+
+        token_mask = (shift_labels != -100).float()
+        denom = token_mask.sum(dim=1).clamp_min(1.0)
+        per_sample = (token_loss * token_mask).sum(dim=1) / denom
+        return per_sample
+
+    def _compute_candidate_contrastive_loss(self, model, inputs):
+        """Candidate-level pairwise ranking loss.
+
+        L = mean(max(0, margin + loss_pos - loss_neg))
+
+        Higher-quality pairs from augmentation can be up-weighted with
+        cl_cand_quality. The value is treated as a confidence weight, not as a
+        label; it is clipped to [0, 1].
         """
         pos_inputs = inputs["cl_cand_pos"]
         neg_inputs = inputs["cl_cand_neg"]
@@ -1228,25 +1365,25 @@ class SPRDTrainer(CausalLMTrainer):
         if not self._has_valid_labels(pos_inputs) or not self._has_valid_labels(neg_inputs):
             return torch.tensor(0.0, device=next(model.parameters()).device, requires_grad=True)
 
-        pos_outputs = model(**pos_inputs)
-        pos_loss = self._reduce_loss(pos_outputs.loss)
-        del pos_outputs
+        pos_losses = self._per_sample_lm_loss(model, pos_inputs)
+        neg_losses = self._per_sample_lm_loss(model, neg_inputs)
 
-        neg_outputs = model(**neg_inputs)
-        neg_loss = self._reduce_loss(neg_outputs.loss)
-        del neg_outputs
+        n = min(pos_losses.numel(), neg_losses.numel())
+        if n == 0:
+            return torch.tensor(0.0, device=next(model.parameters()).device, requires_grad=True)
 
-        gc.collect()
-        torch.cuda.empty_cache()
+        pos_losses = pos_losses[:n]
+        neg_losses = neg_losses[:n]
 
-        # P1-5: Use pre-computed quality scores from augmentation pipeline
-        quality_scores = inputs.get("cl_cand_quality")
+        pair_losses = torch.clamp(pos_losses - neg_losses + self.contrastive_margin, min=0.0)
 
-        return compute_contrastive_loss(
-            pos_loss, neg_loss.unsqueeze(0),
-            quality_scores=quality_scores,
-            margin=self.contrastive_margin
-        )
+        quality = inputs.get("cl_cand_quality")
+        if isinstance(quality, torch.Tensor) and quality.numel() > 0:
+            quality = quality.to(pair_losses.device).float().view(-1)[:n].clamp(0.0, 1.0)
+            if quality.numel() == n and quality.sum() > 0:
+                return (pair_losses * quality).sum() / quality.sum()
+
+        return pair_losses.mean()
 
 
 class UIETrainer(Seq2SeqTrainer):

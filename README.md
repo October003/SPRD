@@ -14,7 +14,7 @@
 - **RE**: 抽取 6 种关系类型（CON, USE, HAS, AFF, OCI, LOI）
 - **Pipeline RE**: NER 和 RE 分开训练，RE 输入包含 gold entities
 
-**数据规模**: ~1000 条训练样本，属于低资源设置。
+**数据规模**: 2000 条标注样本（训练 1000 + 验证 400 + 测试 600），属于低资源设置。
 
 ---
 
@@ -35,7 +35,7 @@
 ┌─────────────────────────────────────────────────────────────────┐
 │                    Stage 1: SPRD 数据增强                        │
 │                                                                  │
-│  原始标注 (1000条)                                                │
+│  原始标注 (2000条: train 1000 + val 400 + test 600)              │
 │       │                                                          │
 │       ├──→ Module A: Schema-aware Evidence (← Distilling SbS)    │
 │       │    LLM 生成 IE-specific 结构化证据                        │
@@ -506,32 +506,28 @@ SPRD/
 ├── configs/
 │   ├── qwen7b_sprd.yaml          # SPRD 主配置 (推荐)
 │   ├── schema.yaml               # Schema 定义 (实体/关系/allowed_patterns/触发词)
-│   ├── teachers.yaml             # 多教师池配置 (provider/model/temperature)
-│   ├── t5_large_contrastive.yaml # T5-large + LoRA + 对比学习
-│   ├── qwen7b_vanilla.yaml       # Vanilla baseline
-│   └── ...                       # 其他 legacy 配置
+│   └── teachers.yaml             # 多教师池配置 (provider/model/temperature)
 ├── dataset/
-│   ├── train.json                # 原始训练数据 (1000 条)
+│   ├── train.json                # 训练集 (1000 条)
 │   ├── val.json                  # 验证集 (400 条)
 │   └── test.json                 # 测试集 (600 条)
+│   # 总计 2000 条标注样本 (12 实体类型, 6 关系类型)
 ├── prompts/
-│   ├── schema_evidence.py        # Module A+B+C+D 提示词 (动态 schema 注入)
-│   ├── forward_reasoning.py      # 前向推理 prompt
-│   ├── backward_question.py      # 反向问题 prompt
-│   ├── backward_reasoning.py     # 反向推理 prompt
-│   └── consistency_check.py      # 一致性检查 prompt
-├── src/
-│   ├── augment_sprd.py           # SPRD 数据增强 (Module A+B+C+D)
-│   ├── schema.py                 # Schema 模块 (多模式验证 + 硬/软约束)
-│   ├── teacher_clients.py        # 多教师 API 客户端 (multi_teacher 至少 2 个)
-│   ├── purification.py           # Module C: 四层净化 (block-splitting 解析)
-│   ├── model_utils.py            # SPRDTrainer + 对比学习 + candidate-level contrastive
-│   ├── train.py                  # 训练脚本 (SPRD 增强检查 + task-specific 权重)
-│   ├── evaluate.py               # 评估脚本 (支持 LoRA adapter)
-│   ├── metrics.py                # IE 指标计算 (per-type + sample_id)
-│   └── utils.py                  # 工具函数
-└── scripts/
-    └── augment.sh / train_combined.sh / evaluate.sh
+│   ├── __init__.py               # 导出所有提示词
+│   └── schema_evidence.py        # Module A/B/C/D 提示词 (动态 schema 注入)
+└── src/
+    ├── augment_sprd.py           # SPRD 数据增强 (Module A/B/C/D)
+    ├── schema.py                 # Schema 模块 (多模式验证 + 硬/软约束)
+    ├── teacher_clients.py        # 多教师 API 客户端 (multi_teacher 至少 2 个)
+    ├── purification.py           # Module C: 四层净化 (block-splitting 解析)
+    ├── model_utils.py            # SPRDTrainer + 对比学习 + candidate-level contrastive
+    ├── train.py                  # 训练脚本 (SPRD 增强检查 + task-specific 权重)
+    ├── evaluate.py               # 评估脚本 (支持 LoRA adapter)
+    ├── metrics.py                # IE 指标计算 (per-type + sample_id)
+    ├── data_loader.py            # 数据加载与预处理
+    ├── config.py                 # 配置解析
+    ├── deepseek_api.py           # DeepSeek API 客户端
+    └── utils.py                  # 工具函数 (seed, logging, span F1)
 ```
 
 ---

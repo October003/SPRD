@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import inspect
 import logging
 from typing import Dict, Optional
 
@@ -13,7 +14,7 @@ from transformers import (
 from peft import LoraConfig, get_peft_model, TaskType
 
 from config import Config
-from data_loader import load_dataset, load_augmented, linearize_sample
+from data_loader import load_dataset, load_augmented, linearize_sample, linearize_entities, linearize_relations
 from model_utils import UIEDataCollator, UIETrainer, CausalLMDataCollator, CausalLMTrainer, ContrastiveTrainer, CODITrainer, SPRDTrainer
 from metrics import build_compute_metrics
 from schema import load_schema
@@ -26,13 +27,127 @@ def _normalize_text(text: str) -> str:
     return re.sub(r'\s+', ' ', text.strip().lower())
 
 
+def get_env_rank() -> int:
+    """Rank from torchrun/accelerate environment before process group is initialized."""
+    return int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0")))
+
+
+def get_env_local_rank() -> int:
+    return int(os.environ.get("LOCAL_RANK", "-1"))
+
+
+def get_env_world_size() -> int:
+    return int(os.environ.get("WORLD_SIZE", "1"))
+
+
 def is_main_process() -> bool:
-    return not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0
+    """Works both before and after torch.distributed initialization."""
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank() == 0
+    return get_env_rank() == 0
 
 
 def cleanup_distributed() -> None:
+    """Let Trainer/Accelerate manage distributed init; clean up only at process end."""
     if dist.is_available() and dist.is_initialized():
         dist.destroy_process_group()
+
+
+def cfg_get(cfg, name: str, default=None):
+    """Read config values safely so older Config classes keep working."""
+    return getattr(cfg, name, default)
+
+
+def configure_process_for_distributed() -> Dict[str, int]:
+    """Set the CUDA device for torchrun-created local ranks.
+
+    This avoids multiple ranks trying to allocate on cuda:0 during model construction.
+    """
+    local_rank = get_env_local_rank()
+    world_size = get_env_world_size()
+    rank = get_env_rank()
+
+    if torch.cuda.is_available() and local_rank >= 0:
+        torch.cuda.set_device(local_rank)
+
+    return {"rank": rank, "local_rank": local_rank, "world_size": world_size}
+
+
+def maybe_enable_tf32(cfg) -> None:
+    """Enable TF32 matmul on Ampere+ GPUs when requested."""
+    if not torch.cuda.is_available():
+        return
+    if bool(cfg_get(cfg, "tf32", True)):
+        try:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.set_float32_matmul_precision("high")
+        except Exception:
+            pass
+
+
+def resolve_torch_dtype(cfg):
+    """Resolve dtype used for loading CausalLM weights."""
+    if bool(cfg_get(cfg, "bf16", False)) and torch.cuda.is_available():
+        return torch.bfloat16
+    if bool(cfg_get(cfg, "fp16", False)) and torch.cuda.is_available():
+        return torch.float16
+    return None
+
+
+def resolve_deepspeed_config(cfg) -> Optional[str]:
+    """Resolve DeepSpeed config path.
+
+    Priority:
+      1. cfg.deepspeed_config / cfg.deepspeed
+      2. SPRD default configs/ds_zero2_sprd.json
+      3. legacy configs/ds_zero2.json
+      4. None
+    """
+    explicit = cfg_get(cfg, "deepspeed_config", None) or cfg_get(cfg, "deepspeed", None)
+    if explicit:
+        return explicit
+
+    if not bool(cfg_get(cfg, "use_deepspeed", True)):
+        return None
+
+    root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    candidates = [
+        os.path.join(root, "configs", "ds_zero2_sprd.json"),
+        os.path.join(root, "configs", "ds_zero2.json"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def filter_training_args_kwargs(cls, kwargs: Dict) -> Dict:
+    """Filter TrainingArguments kwargs by installed transformers version.
+
+    This keeps the script compatible with versions using either eval_strategy or
+    evaluation_strategy, and avoids crashes on newer optional DDP args.
+    """
+    params = set(inspect.signature(cls.__init__).parameters.keys())
+    kwargs = dict(kwargs)
+
+    if "eval_strategy" in kwargs and "eval_strategy" not in params and "evaluation_strategy" in params:
+        kwargs["evaluation_strategy"] = kwargs.pop("eval_strategy")
+
+    return {k: v for k, v in kwargs.items() if k in params and v is not None}
+
+
+def unwrap_model_for_save(trainer):
+    """Unwrap DDP/DeepSpeed/PEFT wrappers for saving."""
+    model = trainer.model
+    if hasattr(trainer, "accelerator"):
+        try:
+            model = trainer.accelerator.unwrap_model(model)
+        except Exception:
+            pass
+    while hasattr(model, "module"):
+        model = model.module
+    return model
 
 
 def get_token_prefix(mode: str, task_type: str) -> Dict[str, str]:
@@ -431,10 +546,23 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
 
 def main():
     cfg = Config.from_args()
+    dist_info = configure_process_for_distributed()
+    maybe_enable_tf32(cfg)
+
     set_seed(cfg.seed)
     setup_logging(cfg.output_dir)
+
+    # Reduce duplicate logs from non-zero ranks.
+    if not is_main_process():
+        logging.getLogger().setLevel(logging.WARNING)
+
     logger.info(f"Config: {cfg}")
     logger.info(f"Detected model_type: {cfg.model_type}")
+    logger.info(
+        f"Distributed context: world_size={dist_info['world_size']}, "
+        f"rank={dist_info['rank']}, local_rank={dist_info['local_rank']}, "
+        f"cuda_available={torch.cuda.is_available()}"
+    )
 
     is_causal = cfg.model_type == "causal"
 
@@ -450,10 +578,22 @@ def main():
     if is_causal:
         tokenizer.padding_side = "left"
 
+    model_load_kwargs = {
+        "config": config,
+        "low_cpu_mem_usage": bool(cfg_get(cfg, "low_cpu_mem_usage", True)),
+    }
+    torch_dtype = resolve_torch_dtype(cfg)
+    if torch_dtype is not None:
+        model_load_kwargs["torch_dtype"] = torch_dtype
+
+    attn_impl = cfg_get(cfg, "attn_implementation", None)
+    if attn_impl:
+        model_load_kwargs["attn_implementation"] = attn_impl
+
     if is_causal:
-        model = AutoModelForCausalLM.from_pretrained(cfg.model_name, config=config)
+        model = AutoModelForCausalLM.from_pretrained(cfg.model_name, **model_load_kwargs)
     else:
-        model = AutoModelForSeq2SeqLM.from_pretrained(cfg.model_name, config=config)
+        model = AutoModelForSeq2SeqLM.from_pretrained(cfg.model_name, **model_load_kwargs)
 
     # Add CODI special tokens before LoRA
     if cfg.codi_enabled and is_causal:
@@ -486,6 +626,9 @@ def main():
             task_type=task_type,
         )
         model = get_peft_model(model, lora_config)
+        if cfg.gradient_checkpointing and hasattr(model, "enable_input_require_grads"):
+            # Required for gradient checkpointing with PEFT/LoRA on CausalLMs.
+            model.enable_input_require_grads()
         model.print_trainable_parameters()
 
     # Disable use_cache for gradient checkpointing compatibility
@@ -829,13 +972,14 @@ def main():
 
     # Training arguments
     if is_causal:
-        # DeepSpeed config for multi-GPU CausalLM training
-        ds_config = None
-        ds_config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "configs", "ds_zero2.json")
-        if os.path.exists(ds_config_path):
-            ds_config = ds_config_path
+        # Multi-GPU CausalLM training. Trainer/Accelerate will initialize DDP/DeepSpeed.
+        ds_config = resolve_deepspeed_config(cfg)
+        if ds_config:
+            logger.info(f"Using DeepSpeed config: {ds_config}")
+        else:
+            logger.info("DeepSpeed disabled or config not found; using standard DDP/single-GPU.")
 
-        training_args = TrainingArguments(
+        training_kwargs = dict(
             output_dir=cfg.output_dir,
             num_train_epochs=cfg.num_epochs,
             per_device_train_batch_size=cfg.per_device_train_batch_size,
@@ -849,8 +993,16 @@ def main():
             gradient_checkpointing=cfg.gradient_checkpointing,
             gradient_checkpointing_kwargs={"use_reentrant": False},
             dataloader_num_workers=cfg.dataloader_num_workers,
+            dataloader_pin_memory=bool(cfg_get(cfg, "dataloader_pin_memory", True)),
+            dataloader_persistent_workers=bool(cfg_get(cfg, "dataloader_persistent_workers", False)),
             ddp_find_unused_parameters=cfg.ddp_find_unused_parameters,
-            max_grad_norm=1.0,
+            ddp_bucket_cap_mb=cfg_get(cfg, "ddp_bucket_cap_mb", 25),
+            ddp_broadcast_buffers=bool(cfg_get(cfg, "ddp_broadcast_buffers", False)),
+            ddp_timeout=int(cfg_get(cfg, "ddp_timeout", 1800)),
+            max_grad_norm=float(cfg_get(cfg, "max_grad_norm", 1.0)),
+            optim=cfg_get(cfg, "optim", "adamw_torch"),
+            lr_scheduler_type=cfg_get(cfg, "lr_scheduler_type", "cosine"),
+            torch_compile=bool(cfg_get(cfg, "torch_compile", False)),
             eval_strategy=cfg.eval_strategy,
             eval_steps=cfg.eval_steps,
             save_strategy="steps",
@@ -861,13 +1013,17 @@ def main():
             greater_is_better=True,
             logging_dir=os.path.join(cfg.output_dir, "logs"),
             logging_steps=cfg.logging_steps,
-            report_to="none",
+            report_to=cfg_get(cfg, "report_to", "none"),
             remove_unused_columns=False,
+            save_safetensors=True,
+            save_on_each_node=bool(cfg_get(cfg, "save_on_each_node", False)),
             seed=cfg.seed,
+            data_seed=cfg.seed,
             deepspeed=ds_config,
         )
+        training_args = TrainingArguments(**filter_training_args_kwargs(TrainingArguments, training_kwargs))
     else:
-        training_args = Seq2SeqTrainingArguments(
+        seq2seq_kwargs = dict(
             output_dir=cfg.output_dir,
             num_train_epochs=cfg.num_epochs,
             per_device_train_batch_size=cfg.per_device_train_batch_size,
@@ -880,8 +1036,15 @@ def main():
             bf16=cfg.bf16 and torch.cuda.is_available(),
             gradient_checkpointing=cfg.gradient_checkpointing,
             dataloader_num_workers=cfg.dataloader_num_workers,
+            dataloader_pin_memory=bool(cfg_get(cfg, "dataloader_pin_memory", True)),
+            dataloader_persistent_workers=bool(cfg_get(cfg, "dataloader_persistent_workers", False)),
             ddp_find_unused_parameters=cfg.ddp_find_unused_parameters,
-            max_grad_norm=1.0,
+            ddp_bucket_cap_mb=cfg_get(cfg, "ddp_bucket_cap_mb", 25),
+            ddp_broadcast_buffers=bool(cfg_get(cfg, "ddp_broadcast_buffers", False)),
+            ddp_timeout=int(cfg_get(cfg, "ddp_timeout", 1800)),
+            max_grad_norm=float(cfg_get(cfg, "max_grad_norm", 1.0)),
+            optim=cfg_get(cfg, "optim", "adamw_torch"),
+            lr_scheduler_type=cfg_get(cfg, "lr_scheduler_type", "cosine"),
             eval_strategy=cfg.eval_strategy,
             eval_steps=cfg.eval_steps,
             save_strategy="steps",
@@ -894,10 +1057,14 @@ def main():
             generation_max_length=cfg.max_output_length,
             logging_dir=os.path.join(cfg.output_dir, "logs"),
             logging_steps=cfg.logging_steps,
-            report_to="none",
+            report_to=cfg_get(cfg, "report_to", "none"),
             remove_unused_columns=False,
+            save_safetensors=True,
+            save_on_each_node=bool(cfg_get(cfg, "save_on_each_node", False)),
             seed=cfg.seed,
+            data_seed=cfg.seed,
         )
+        training_args = Seq2SeqTrainingArguments(**filter_training_args_kwargs(Seq2SeqTrainingArguments, seq2seq_kwargs))
 
     # Data collator
     if is_causal:
@@ -1038,14 +1205,18 @@ def main():
         logger.info(f"Saving model to {cfg.output_dir}")
         save_path = os.path.join(cfg.output_dir, "final")
         if is_causal and cfg.use_lora:
-            # For CausalLM + LoRA, merge adapter weights with base model for easy evaluation
-            logger.info("Merging LoRA weights with base model")
-            # Unwrap from DeepSpeed/DDP if needed
-            raw_model = trainer.model
-            while hasattr(raw_model, "module"):
-                raw_model = raw_model.module
-            merged_model = raw_model.merge_and_unload()
-            merged_model.save_pretrained(save_path)
+            merge_lora = bool(cfg_get(cfg, "merge_lora_after_train", False))
+            raw_model = unwrap_model_for_save(trainer)
+
+            if merge_lora and hasattr(raw_model, "merge_and_unload"):
+                logger.info("Merging LoRA weights with base model")
+                merged_model = raw_model.merge_and_unload()
+                merged_model.save_pretrained(save_path, safe_serialization=True)
+            else:
+                # Multi-GPU/DeepSpeed-safe default: save PEFT adapter.
+                # evaluate.py should load this adapter with the base model.
+                logger.info("Saving LoRA adapter without merging")
+                raw_model.save_pretrained(save_path, safe_serialization=True)
         else:
             trainer.save_model(save_path)
         tokenizer.save_pretrained(save_path)

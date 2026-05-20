@@ -1,0 +1,55 @@
+# Add/merge these fields into configs/qwen7b_sprd.yaml for multi-GPU SPRD.
+# Recommended starting point for Qwen2.5-7B LoRA on 2-4 GPUs.
+
+model_type: causal
+sprd_enabled: true
+
+# Mixed precision
+bf16: true
+fp16: false
+tf32: true
+low_cpu_mem_usage: true
+# Use only if flash-attn is installed and compatible with your GPU/CUDA stack.
+# attn_implementation: flash_attention_2
+
+# Multi-GPU / DeepSpeed
+use_deepspeed: true
+deepspeed_config: configs/ds_zero2_sprd.json
+ddp_find_unused_parameters: false
+ddp_broadcast_buffers: false
+ddp_bucket_cap_mb: 25
+ddp_timeout: 1800
+save_on_each_node: false
+
+# Throughput / memory
+gradient_checkpointing: true
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+dataloader_num_workers: 4
+dataloader_pin_memory: true
+dataloader_persistent_workers: false
+optim: adamw_torch
+lr_scheduler_type: cosine
+max_grad_norm: 1.0
+torch_compile: false
+
+# LoRA saving
+# Safer for DeepSpeed/DDP: save adapter, then let evaluate.py load base+adapter.
+merge_lora_after_train: false
+
+# SPRD loss weights
+ner_alpha: 0.85
+ner_beta: 0.10
+ner_gamma: 0.05
+re_alpha: 0.60
+re_beta: 0.20
+re_gamma: 0.10
+contrastive_enabled: true
+contrastive_lambda: 0.15
+contrastive_margin: 0.5
+contrastive_temperature: 1.5
+contrastive_sample_interval: 500
+
+# Schema
+schema_config_path: configs/schema.yaml

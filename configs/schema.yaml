@@ -1,0 +1,296 @@
+# SPRD Schema Configuration
+# Frequency-aware schema for low-resource agricultural IE.
+#
+# Core design:
+# - Hard constraints: entity type label set, relation type label set, span locatability.
+# - Soft constraints: relation type-pattern priors, triggers, empirical train-set frequency.
+# - Gold annotations must never be removed only because a type combination is rare.
+# - Empirical relation_patterns should be derived from TRAIN split only to avoid dev/test leakage.
+
+schema_policy:
+  # Build empirical head_type-relation-tail_type statistics from training data.
+  use_frequency_schema: true
+
+  # Do not treat allowed_patterns below as exhaustive hard constraints.
+  # They are domain priors used for scoring, prompt injection, and negative construction.
+  allowed_patterns_are_hard: false
+
+  # Keep rare observed train combinations as valid long-tail patterns.
+  keep_rare_patterns: true
+
+  # Gold labels override schema prior.
+  gold_override_schema: true
+
+  # Status assignment for empirical patterns.
+  # Recommended: a pattern is core if it contributes to the cumulative top 95%
+  # within its relation OR has count >= min_core_count.
+  core_coverage: 0.95
+  min_core_count: 5
+  min_observed_count: 3
+
+  # Prompt should show only top-K common patterns per relation, not all 180 combinations.
+  prompt_top_k: 10
+
+  # Statuses treated as usable positive schema evidence.
+  valid_statuses:
+    - core
+    - observed
+    - rare
+    - prior
+    - label_only
+
+  # Statuses that should not become positive teacher supervision unless gold-overridden.
+  negative_statuses:
+    - unseen
+    - invalid_entity
+    - invalid_relation
+
+entity_types:
+  CROP:
+    name: 作物
+    desc: 作物物种名称
+  VAR:
+    name: 品种
+    desc: 审定/登记/推广的品种名称
+  TRT:
+    name: 性状
+    desc: 品种关注的农艺/品质/抗性性状
+  GST:
+    name: 生育时期
+    desc: 作物生长发育阶段
+  GENE:
+    name: 基因
+    desc: 功能基因或候选基因
+  QTL:
+    name: 数量性状位点
+    desc: QTL 位点或区间
+  MRK:
+    name: 分子标记
+    desc: SSR/SNP 等分子标记
+  CHR:
+    name: 染色体
+    desc: 染色体编号或名称
+  BM:
+    name: 育种方法
+    desc: 杂交、选择、诱变等育种手段
+  CROSS:
+    name: 亲本/杂交组合
+    desc: 杂交亲本或组合名称
+  ABS:
+    name: 非生物胁迫
+    desc: 干旱、盐碱、高温等非生物胁迫条件
+  BIS:
+    name: 生物胁迫
+    desc: 病害、虫害等生物胁迫条件
+
+relation_types:
+  CON:
+    name: contains
+    desc: 归属、包含、等同、类别或材料来源关系；在 MGBIE 中该关系组合较宽，不能只限定为 VAR/CROSS→CROP。
+    # Domain prior patterns, not exhaustive hard allowed patterns.
+    allowed_patterns:
+      - head: [CROP, VAR, CROSS, GENE, QTL, TRT, BM, ABS, BIS, CHR, MRK]
+        tail: [CROP, VAR, CROSS, GENE, QTL, TRT, BM, ABS, BIS, CHR, MRK]
+    core_examples:
+      - pattern: CROP-CON-VAR
+        note: 作物与品种/材料归属或包含关系，高频核心模式
+      - pattern: GENE-CON-GENE
+        note: 基因别名、亚型、成员或包含关系
+      - pattern: TRT-CON-TRT
+        note: 性状上下位或等同关系
+      - pattern: CROP-CON-CROP
+        note: 作物类别/种属关系
+      - pattern: VAR-CON-VAR
+        note: 品种、材料或别名关系
+    triggers:
+      - "属于"
+      - "包含"
+      - "包括"
+      - "为"
+      - "是"
+      - "品种"
+      - "作物"
+      - "类型"
+      - "材料"
+      - "belongs to"
+      - "contains"
+      - "includes"
+      - "is a"
+      - "cultivar of"
+      - "variety of"
+
+  USE:
+    name: uses
+    desc: 使用、采用、利用某方法、材料、基因、标记、QTL、性状或资源的关系；数据中 BM 作为 head 很常见。
+    allowed_patterns:
+      - head: [BM, VAR, CROP, CROSS, GENE, MRK, QTL, TRT, CHR, BIS]
+        tail: [BM, QTL, GENE, TRT, MRK, VAR, CROSS, CROP, ABS, CHR, GST]
+    core_examples:
+      - pattern: BM-USE-QTL
+        note: 育种/分析方法使用 QTL 信息
+      - pattern: BM-USE-GENE
+        note: 方法使用或利用基因
+      - pattern: BM-USE-TRT
+        note: 方法围绕性状选择或利用
+      - pattern: BM-USE-MRK
+        note: 标记辅助选择等方法使用分子标记
+      - pattern: VAR-USE-BM
+        note: 品种采用某育种方法
+    triggers:
+      - "采用"
+      - "利用"
+      - "使用"
+      - "通过"
+      - "选育"
+      - "培育"
+      - "杂交"
+      - "诱变"
+      - "筛选"
+      - "辅助选择"
+      - "bred by"
+      - "derived from"
+      - "developed by"
+      - "selected through"
+      - "obtained by"
+      - "used"
+      - "using"
+      - "utilized"
+
+  HAS:
+    name: has
+    desc: 实体具有、携带、表现或关联某性状/基因/胁迫/位点等属性；VAR/CROP→TRT 是核心，但不是唯一合法组合。
+    allowed_patterns:
+      - head: [VAR, CROP, QTL, GENE, TRT, BM, ABS, CROSS]
+        tail: [TRT, GENE, BIS, ABS, VAR, CROP, GST, QTL]
+    core_examples:
+      - pattern: VAR-HAS-TRT
+        note: 品种具有或表现某性状，高频核心模式
+      - pattern: CROP-HAS-TRT
+        note: 作物具有或关注某性状
+      - pattern: QTL-HAS-TRT
+        note: QTL 对应某性状
+      - pattern: VAR-HAS-GENE
+        note: 品种携带或包含某基因
+      - pattern: GENE-HAS-TRT
+        note: 基因具有性状效应或相关性状
+    triggers:
+      - "具有"
+      - "含有"
+      - "携带"
+      - "表现为"
+      - "表现出"
+      - "性状"
+      - "抗"
+      - "高产"
+      - "优质"
+      - "耐"
+      - "exhibits"
+      - "shows"
+      - "possesses"
+      - "contains"
+      - "carries"
+      - "characterized by"
+      - "with"
+      - "displaying"
+      - "resistant to"
+
+  AFF:
+    name: affects
+    desc: 影响、调控、导致、响应、关联或贡献关系；不仅限于胁迫/基因/QTL/标记→性状。
+    allowed_patterns:
+      - head: [GENE, ABS, BIS, TRT, QTL, BM, VAR, MRK, CROP, CHR]
+        tail: [TRT, GENE, ABS, CROP, VAR, BIS, GST, QTL, BM, CHR]
+    core_examples:
+      - pattern: GENE-AFF-TRT
+        note: 基因影响或调控性状，高频核心模式
+      - pattern: ABS-AFF-TRT
+        note: 非生物胁迫影响性状，高频核心模式
+      - pattern: ABS-AFF-GENE
+        note: 胁迫影响基因表达或功能
+      - pattern: TRT-AFF-TRT
+        note: 性状间影响或相关
+      - pattern: QTL-AFF-TRT
+        note: QTL 影响或控制性状
+    triggers:
+      - "影响"
+      - "调控"
+      - "关联"
+      - "控制"
+      - "导致"
+      - "提高"
+      - "降低"
+      - "响应"
+      - "促进"
+      - "抑制"
+      - "affects"
+      - "regulates"
+      - "controls"
+      - "associated with"
+      - "confers"
+      - "influences"
+      - "contributes to"
+      - "responsible for"
+      - "responds to"
+
+  OCI:
+    name: occurs_in
+    desc: 发生、测定、观察、表达或出现于某时期/阶段/条件；TRT/ABS/BIS→GST 是核心，但保留真实长尾组合。
+    allowed_patterns:
+      - head: [TRT, ABS, BIS, GST, VAR, CROSS, QTL]
+        tail: [GST, TRT, ABS, VAR, CROP, CROSS]
+    core_examples:
+      - pattern: TRT-OCI-GST
+        note: 性状在某生育时期发生或测定，高频核心模式
+      - pattern: ABS-OCI-GST
+        note: 非生物胁迫发生于某时期
+      - pattern: BIS-OCI-GST
+        note: 生物胁迫发生于某时期
+      - pattern: TRT-OCI-TRT
+        note: 性状/表现发生在另一性状或条件上下文中
+    triggers:
+      - "发生于"
+      - "测定于"
+      - "观察于"
+      - "出现在"
+      - "在"
+      - "期间"
+      - "时期"
+      - "阶段"
+      - "observed at"
+      - "measured during"
+      - "at stage"
+      - "during"
+      - "in the period"
+
+  LOI:
+    name: located_in
+    desc: 定位、映射、连锁、位于、关联到染色体/区间/QTL/性状等；QTL→TRT 是数据高频核心模式，不能被旧 CHR-only schema 过滤。
+    allowed_patterns:
+      - head: [QTL, GENE, MRK, CHR, TRT, BM, ABS, VAR, CROP]
+        tail: [TRT, CHR, QTL, MRK, GENE, GST, VAR, BIS, ABS]
+    core_examples:
+      - pattern: QTL-LOI-TRT
+        note: QTL 定位或关联到性状，高频核心模式
+      - pattern: QTL-LOI-CHR
+        note: QTL 定位于染色体
+      - pattern: GENE-LOI-TRT
+        note: 基因定位/关联到性状或性状位点
+      - pattern: MRK-LOI-QTL
+        note: 分子标记定位/连锁到 QTL
+      - pattern: MRK-LOI-TRT
+        note: 分子标记定位/关联到性状
+    triggers:
+      - "定位于"
+      - "位于"
+      - "映射到"
+      - "连锁"
+      - "关联区间"
+      - "染色体"
+      - "区间"
+      - "located on"
+      - "mapped to"
+      - "linked to"
+      - "on chromosome"
+      - "assigned to"
+      - "positioned on"
+      - "associated locus"
