@@ -1165,6 +1165,7 @@ def augment_one_task_with_multi_teachers(
         text=sample["text"],
         task_type=task_type,
         relation_constraints=relation_constraints,
+        schema=schema,
     )
 
     # Module D extension: candidate discovery without gold labels.
