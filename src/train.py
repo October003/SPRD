@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import logging
 from typing import Dict, Optional
@@ -19,6 +20,10 @@ from schema import load_schema
 from utils import setup_logging
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_text(text: str) -> str:
+    return re.sub(r'\s+', ' ', text.strip().lower())
 
 
 def is_main_process() -> bool:
@@ -395,6 +400,10 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
         model_inputs["cl_cand_neg_attention_mask"] = cl_cand_neg_enc["attention_mask"]
         model_inputs["cl_cand_neg_labels"] = cl_cand_neg_enc["labels"]
 
+        # P1-5: Pass quality scores through (not tokenized, just carried)
+        cl_cand_quality = examples.get("cl_cand_quality", [1.0] * len(inputs))
+        model_inputs["cl_cand_quality"] = cl_cand_quality
+
     # CODI: Student 任务 (隐空间推理)
     if codi_enabled:
         ct_token = " <ct>" * codi_num_thoughts
@@ -510,24 +519,28 @@ def main():
         logger.info(f"Loading augmented data from {cfg.augmented_path}")
         augmented = load_augmented(cfg.augmented_path)
 
-        # Separate consistent and hard negatives
-        consistent = [s for s in augmented if s.get("is_consistent", True) and not s.get("is_hard_negative", False)]
+        # Separate hard negatives from main samples
+        # P0-2: Keep ALL non-hard-negative samples (gold labels are always valid).
+        # Use is_consistent as quality signal for evidence, not as death switch.
         hard_negatives_list = [s for s in augmented if s.get("is_hard_negative", False)]
+        non_negative = [s for s in augmented if not s.get("is_hard_negative", False)]
 
-        # Quality masking: filter augmented samples with poor evidence
+        # Quality masking: mask evidence for inconsistent or low-quality samples
+        # (but keep the sample — gold predict target is still valid)
         MIN_EVIDENCE_LEN = 20
-        quality_consistent = []
-        skipped_quality = 0
-        for s in consistent:
+        evidence_masked = 0
+        for s in non_negative:
+            is_consistent = s.get("is_consistent", True)
             fwd = s.get("forward_reasoning", "")
-            if len(fwd.strip()) < MIN_EVIDENCE_LEN:
-                skipped_quality += 1
-                continue
-            quality_consistent.append(s)
-        consistent = quality_consistent
-        if skipped_quality:
-            logger.info(f"Quality masking: skipped {skipped_quality} samples with evidence < {MIN_EVIDENCE_LEN} chars")
-        logger.info(f"Consistent: {len(consistent)}, Hard negatives: {len(hard_negatives_list)}")
+            if not is_consistent or len(fwd.strip()) < MIN_EVIDENCE_LEN:
+                # Mask evidence: don't use for explain/forward loss
+                s["forward_reasoning"] = ""
+                s["purified_evidence"] = ""
+                evidence_masked += 1
+        consistent = non_negative  # All non-negative samples are kept
+        if evidence_masked:
+            logger.info(f"Quality masking: masked evidence for {evidence_masked} inconsistent/low-quality samples")
+        logger.info(f"Samples: {len(consistent)}, Hard negatives: {len(hard_negatives_list)}")
 
         # Regenerate linearized for all augmented samples
         for s in augmented:
@@ -542,35 +555,124 @@ def main():
             aug_by_key[key] = s
 
         # Generate simple structured evidence from gold labels
+        # P2-1: Format matches Module A prompt output (EVIDENCE_SPAN, CONTEXT_TRIGGER, etc.)
         def _simple_evidence_ner(sample):
             parts = []
             for e in sample.get("entities", []):
-                parts.append(f"[ENTITY] {e['text']}\n[TYPE] {e['label']}\n[EVIDENCE] {e['text']}\n[TRIGGER] {e['text']}\n[ROLE] entity\n[SCHEMA] {e['label']} type entity")
+                parts.append(
+                    f"[ENTITY] {e['text']}\n"
+                    f"[TYPE] {e['label']}\n"
+                    f"[EVIDENCE_SPAN] {e['text']}\n"
+                    f"[CONTEXT_TRIGGER] {e['text']}\n"
+                    f"[BOUNDARY_REASON] exact gold span from annotation\n"
+                    f"[SCHEMA_NOTE] {e['label']} type entity"
+                )
             return "\n\n".join(parts)
 
         def _simple_evidence_re(sample):
             parts = []
             for r in sample.get("relations", []):
-                parts.append(f"[HEAD] {r['head']} ([TYPE] {r['head_type']})\n[RELATION] {r['label']}\n[TAIL] {r['tail']} ([TYPE] {r['tail_type']})\n[EVIDENCE] {r['head']} ... {r['tail']}\n[TRIGGER] {r['label']}\n[HEAD_ROLE] subject\n[TAIL_ROLE] object\n[SCHEMA] {r['label']} relation")
+                parts.append(
+                    f"[HEAD] {r['head']} ([TYPE] {r['head_type']})\n"
+                    f"[RELATION] {r['label']}\n"
+                    f"[TAIL] {r['tail']} ([TYPE] {r['tail_type']})\n"
+                    f"[EVIDENCE_SENTENCE] {r['head']} ... {r['tail']}\n"
+                    f"[TRIGGER] {r['label']}\n"
+                    f"[SCHEMA] {r['head_type']}-{r['label']}-{r['tail_type']}\n"
+                    f"[HEAD_ROLE] subject\n"
+                    f"[TAIL_ROLE] object"
+                )
             return "\n\n".join(parts)
 
-        def _build_candidate_contrastive(sample, task_type, contrastive_candidates):
-            """Build candidate-level contrastive pairs from teacher conflicts (QCRD migration).
+        def _score_negative_candidate(sample, neg, source):
+            """Score a negative candidate for quality-weighted contrastive loss.
 
-            Returns (pos_input, pos_target, neg_input, neg_target).
-            Positive and negative have DIFFERENT inputs (different candidate relations).
+            P1-5: Higher score = harder/more informative negative.
+            Components:
+              - Schema validity: schema-valid negatives are harder (0.4)
+              - Source: teacher_conflict > discovery_false_positive > schema_invalid (0.3)
+              - Text evidence: neg text appears in sample text (0.2)
+              - Base: 0.1
+            """
+            score = 0.1
+            # Schema validity: schema-valid unsupported is the hardest
+            neg_type = neg.get("negative_type", "")
+            if neg_type in ("schema_valid_hard", "head_tail_swap", "cross_entity"):
+                score += 0.4  # schema-valid = hardest
+            elif neg_type == "false_positive":
+                score += 0.3  # LLM thought it existed
+            elif neg_type == "schema_invalid":
+                score += 0.1  # easy to reject
+
+            # Source quality
+            if source == "teacher_conflict":
+                score += 0.3
+            elif source == "discovery_false_positive":
+                score += 0.2
+            else:
+                score += 0.1
+
+            # Text evidence: does neg appear in text?
+            text = _normalize_text(sample.get("text", ""))
+            neg_head = _normalize_text(neg.get("head", ""))
+            neg_tail = _normalize_text(neg.get("tail", ""))
+            if neg_head and neg_tail and neg_head in text and neg_tail in text:
+                score += 0.2
+            elif neg_head and neg_head in text:
+                score += 0.1
+
+            return min(score, 1.0)
+
+        def _find_positive_relation_for_negative(sample, neg):
+            """Find a gold relation to pair with a negative for contrastive learning.
+
+            P0-4: For schema_invalid / discovery_false_positive negatives,
+            we need a positive from gold to form the contrastive pair.
+            """
+            gold_rels = sample.get("relations", [])
+            if not gold_rels:
+                return None
+            # Prefer same head entity
+            neg_head = _normalize_text(neg.get("head", ""))
+            for r in gold_rels:
+                if _normalize_text(r["head"]) == neg_head:
+                    return r
+            # Fallback: any gold relation
+            return gold_rels[0]
+
+        def _build_candidate_contrastive(sample, task_type, contrastive_candidates):
+            """Build candidate-level contrastive pairs (QCRD migration).
+
+            Supports three negative sources:
+            1. teacher_conflict: has both positive and negative
+            2. schema_invalid: negative only, find positive from gold
+            3. discovery_false_positive: negative only, find positive from gold
+
+            Returns (pos_input, pos_target, neg_input, neg_target, quality_score).
             """
             if task_type != "re" or not contrastive_candidates:
-                return "", "", "", ""
+                return "", "", "", "", 1.0
 
-            # Find first teacher_conflict pair with both positive and negative
+            SUPPORTED_SOURCES = {"teacher_conflict", "schema_invalid", "discovery_false_positive"}
+
             for cand in contrastive_candidates:
-                if cand.get("source") != "teacher_conflict":
+                source = cand.get("source", "")
+                if source not in SUPPORTED_SOURCES:
                     continue
-                pos = cand.get("positive")
+
                 neg = cand.get("negative")
-                if not pos or not neg:
+                if not neg:
                     continue
+
+                if source == "teacher_conflict":
+                    pos = cand.get("positive")
+                    if not pos:
+                        continue
+                else:
+                    # schema_invalid / discovery_false_positive: find positive from gold
+                    pos = _find_positive_relation_for_negative(sample, neg)
+                    if not pos:
+                        continue
 
                 head = pos.get("head", pos.get("text", ""))
                 head_type = pos.get("head_type", pos.get("label", ""))
@@ -579,19 +681,30 @@ def main():
                 pos_rel = pos.get("label", "")
                 neg_rel = neg.get("label", "")
 
+                # Skip if pos and neg are the same relation (no contrast)
+                if pos_rel == neg_rel and source == "teacher_conflict":
+                    continue
+
                 # Positive input: correct candidate relation
                 pos_str = f"[H] {head} [T] {head_type} [R] {pos_rel} [O] {tail} [T] {tail_type}"
                 pos_input = f"candidate_verify: {sample['text']} [CANDIDATE] {pos_str}"
                 pos_target = f"[SUPPORTED] Yes [EVIDENCE] {head} ... {tail}"
 
-                # Negative input: wrong candidate relation (same entity pair, different relation)
-                neg_str = f"[H] {head} [T] {head_type} [R] {neg_rel} [O] {tail} [T] {tail_type}"
+                # Negative input: wrong candidate relation
+                neg_head = neg.get("head", head)
+                neg_head_type = neg.get("head_type", head_type)
+                neg_tail = neg.get("tail", tail)
+                neg_tail_type = neg.get("tail_type", tail_type)
+                neg_str = f"[H] {neg_head} [T] {neg_head_type} [R] {neg_rel} [O] {neg_tail} [T] {neg_tail_type}"
                 neg_input = f"candidate_verify: {sample['text']} [CANDIDATE] {neg_str}"
-                neg_target = f"[SUPPORTED] No [EVIDENCE] {head} ... {tail} [ERROR_TYPE] wrong_relation"
+                neg_target = f"[SUPPORTED] No [EVIDENCE] {neg_head} ... {neg_tail} [ERROR_TYPE] wrong_relation"
 
-                return pos_input, pos_target, neg_input, neg_target
+                # P1-5: Pre-compute quality score for this negative
+                quality = _score_negative_candidate(sample, neg, source)
 
-            return "", "", "", ""
+                return pos_input, pos_target, neg_input, neg_target, quality
+
+            return "", "", "", "", 1.0
 
         from datasets import Dataset
 
@@ -626,13 +739,14 @@ def main():
                 contrastive_candidates = aug.get("contrastive_candidates", [])
                 new_s["contrastive_candidates"] = contrastive_candidates
                 # Build candidate-level contrastive: separate pos/neg inputs
-                cl_pos_input, cl_pos_target, cl_neg_input, cl_neg_target = _build_candidate_contrastive(
+                cl_pos_input, cl_pos_target, cl_neg_input, cl_neg_target, cl_quality = _build_candidate_contrastive(
                     s, task_type, contrastive_candidates
                 )
                 new_s["cl_cand_pos_input"] = cl_pos_input
                 new_s["cl_cand_pos_target"] = cl_pos_target
                 new_s["cl_cand_neg_input"] = cl_neg_input
                 new_s["cl_cand_neg_target"] = cl_neg_target
+                new_s["cl_cand_quality"] = cl_quality
                 merged.append(new_s)
                 replaced += 1
 

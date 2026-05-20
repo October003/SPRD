@@ -49,7 +49,7 @@ relation_types:
     allowed_patterns:
       - head: [VAR, CROSS]
         tail: [CROP]
-    triggers: ["属于", "为", "是", "品种", "作物"]
+    triggers: ["属于", "为", "是", "品种", "作物", "belongs to", "is a", "cultivar of", "variety of"]
 
   USE:
     name: uses
@@ -57,7 +57,7 @@ relation_types:
     allowed_patterns:
       - head: [VAR, CROP, CROSS]
         tail: [BM]
-    triggers: ["采用", "利用", "通过", "选育", "培育", "杂交", "诱变"]
+    triggers: ["采用", "利用", "通过", "选育", "培育", "杂交", "诱变", "bred by", "derived from", "developed by", "selected through", "obtained by"]
 
   HAS:
     name: has
@@ -65,7 +65,7 @@ relation_types:
     allowed_patterns:
       - head: [VAR, CROP, CROSS]
         tail: [TRT]
-    triggers: ["具有", "表现为", "性状", "抗", "高产", "优质", "耐"]
+    triggers: ["具有", "表现为", "性状", "抗", "高产", "优质", "耐", "exhibits", "shows", "possesses", "characterized by", "with", "displaying", "resistant to"]
 
   AFF:
     name: affects
@@ -75,7 +75,7 @@ relation_types:
         tail: [TRT]
       - head: [GENE, MRK, QTL]
         tail: [TRT]
-    triggers: ["影响", "调控", "关联", "控制", "导致", "提高", "降低", "响应"]
+    triggers: ["影响", "调控", "关联", "控制", "导致", "提高", "降低", "响应", "affects", "regulates", "controls", "associated with", "confers", "influences", "contributes to", "responsible for"]
 
   OCI:
     name: occurs_in
@@ -83,7 +83,7 @@ relation_types:
     allowed_patterns:
       - head: [TRT, ABS, BIS]
         tail: [GST]
-    triggers: ["发生于", "测定于", "在", "期间", "时期", "阶段"]
+    triggers: ["发生于", "测定于", "在", "期间", "时期", "阶段", "observed at", "measured during", "at stage", "during", "in the period"]
 
   LOI:
     name: located_in
@@ -91,4 +91,4 @@ relation_types:
     allowed_patterns:
       - head: [MRK, QTL, GENE]
         tail: [CHR, QTL]
-    triggers: ["定位于", "位于", "连锁", "关联区间", "染色体", "区间"]
+    triggers: ["定位于", "位于", "连锁", "关联区间", "染色体", "区间", "located on", "mapped to", "linked to", "on chromosome", "assigned to", "positioned on"]

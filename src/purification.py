@@ -671,6 +671,112 @@ def _find_teacher_conflicts(
     return conflicts
 
 
+def _align_teacher_entities_to_gold(
+    gold_entities: List[Dict],
+    all_teacher_entities: List[List[Dict]],
+    teacher_names: List[str],
+) -> List[Dict]:
+    """Align teacher evidence fields to gold entities.
+
+    For each gold entity, find matching teacher outputs and copy their
+    evidence fields (evidence_span, context_trigger, boundary_reason, schema_note).
+    This ensures purified_evidence is teacher-derived, not a gold template.
+
+    P0-3: gold labels decide 'what', teacher evidence decides 'why'.
+    """
+    aligned = []
+    for gold in gold_entities:
+        matches = []
+        for ti, ents in enumerate(all_teacher_entities):
+            for e in ents:
+                if (_normalize_text(e.get("text", "")) == _normalize_text(gold.get("text", ""))
+                        and e.get("label") == gold.get("label")):
+                    item = dict(gold)
+                    item.update({
+                        "evidence_span": e.get("evidence_span", gold["text"]),
+                        "context_trigger": e.get("context_trigger", ""),
+                        "boundary_reason": e.get("boundary_reason", ""),
+                        "schema_note": e.get("schema_note", f"{gold['label']} type entity"),
+                        "_teacher": teacher_names[ti],
+                    })
+                    matches.append(item)
+
+        if matches:
+            # Pick teacher with most complete evidence
+            best = max(
+                matches,
+                key=lambda x: sum(bool(x.get(k)) for k in ["evidence_span", "context_trigger", "boundary_reason", "schema_note"])
+            )
+            best["_teachers"] = [m["_teacher"] for m in matches]
+            aligned.append(best)
+        else:
+            # No teacher matched — use gold with default evidence
+            item = dict(gold)
+            item["evidence_span"] = gold["text"]
+            item["context_trigger"] = ""
+            item["boundary_reason"] = ""
+            item["schema_note"] = f"{gold.get('label', '')} type entity"
+            item["_teachers"] = []
+            aligned.append(item)
+
+    return aligned
+
+
+def _align_teacher_relations_to_gold(
+    gold_relations: List[Dict],
+    all_teacher_relations: List[List[Dict]],
+    teacher_names: List[str],
+) -> List[Dict]:
+    """Align teacher evidence fields to gold relations.
+
+    For each gold relation, find matching teacher outputs and copy their
+    evidence fields (evidence, trigger, schema_note, head_role, tail_role).
+    This ensures purified_evidence is teacher-derived, not a gold template.
+
+    P0-3: gold labels decide 'what', teacher evidence decides 'why'.
+    """
+    aligned = []
+    for gold in gold_relations:
+        matches = []
+        for ti, rels in enumerate(all_teacher_relations):
+            for r in rels:
+                same = (
+                    _normalize_text(r.get("head", "")) == _normalize_text(gold.get("head", ""))
+                    and r.get("label") == gold.get("label")
+                    and _normalize_text(r.get("tail", "")) == _normalize_text(gold.get("tail", ""))
+                )
+                if same:
+                    item = dict(gold)
+                    item.update({
+                        "evidence": r.get("evidence", ""),
+                        "trigger": r.get("trigger", ""),
+                        "schema_note": r.get("schema_note", ""),
+                        "head_role": r.get("head_role", "subject"),
+                        "tail_role": r.get("tail_role", "object"),
+                        "_teacher": teacher_names[ti],
+                    })
+                    matches.append(item)
+
+        if matches:
+            best = max(
+                matches,
+                key=lambda x: sum(bool(x.get(k)) for k in ["evidence", "trigger", "schema_note", "head_role", "tail_role"])
+            )
+            best["_teachers"] = [m["_teacher"] for m in matches]
+            aligned.append(best)
+        else:
+            item = dict(gold)
+            item["evidence"] = f"{gold.get('head', '')} ... {gold.get('tail', '')}"
+            item["trigger"] = gold.get("label", "")
+            item["schema_note"] = f"{gold.get('head_type', '')}-{gold.get('label', '')}-{gold.get('tail_type', '')}"
+            item["head_role"] = "subject"
+            item["tail_role"] = "object"
+            item["_teachers"] = []
+            aligned.append(item)
+
+    return aligned
+
+
 def purify_teacher_outputs(
     teacher_outputs: List[Dict],
     gold_entities: List[Dict],
@@ -798,7 +904,7 @@ def purify_teacher_outputs(
         s_score = r.get("_schema_score", 0.5)
         r["_score"] = s_score * (0.5 + 0.5 * agreement_ratio)
 
-    # Layer 4: Gold Consistency — gold labels always preserved
+    # Layer 4: Gold Consistency — gold labels always preserved for predict target
     final_entities = list(gold_entities) if gold_entities else agreed_entities
     final_relations = list(gold_relations) if gold_relations else agreed_relations
 
@@ -807,11 +913,25 @@ def purify_teacher_outputs(
     if not gold_relations:
         final_relations = agreed_relations
 
-    # Build purified evidence
+    # P0-3: Build purified evidence by aligning teacher evidence to gold labels.
+    # gold labels decide "what to extract" (predict target)
+    # teacher evidence decides "why to extract" (evidence target)
     if task_type == "ner":
-        purified_evidence = _build_purified_evidence_ner(final_entities, teacher_names)
+        if gold_entities:
+            evidence_entities = _align_teacher_entities_to_gold(
+                gold_entities, all_parsed_entities, teacher_names,
+            )
+        else:
+            evidence_entities = agreed_entities
+        purified_evidence = _build_purified_evidence_ner(evidence_entities, teacher_names)
     else:
-        purified_evidence = _build_purified_evidence_re(final_relations, teacher_names)
+        if gold_relations:
+            evidence_relations = _align_teacher_relations_to_gold(
+                gold_relations, all_parsed_relations, teacher_names,
+            )
+        else:
+            evidence_relations = agreed_relations
+        purified_evidence = _build_purified_evidence_re(evidence_relations, teacher_names)
 
     # Find teacher conflicts for contrastive learning (Module D)
     contrastive_candidates = _find_teacher_conflicts(

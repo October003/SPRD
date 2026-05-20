@@ -299,6 +299,8 @@ L_contrastive = max(0, margin - s_pos + s_neg)
 
 SPRD 完整框架实验待补充。配置: `configs/qwen7b_sprd.yaml`。
 
+> **模型路径说明**: SPRD 完整框架（Module A+B+C+D、task-specific weights、candidate-level contrastive）仅在 CausalLM 路径（Qwen2.5-7B LoRA）下完整支持。T5/Seq2Seq 路径作为 legacy baseline 对比，不包含 verify_ner/verify_re 拆分、candidate-level contrastive 和 SPRD per-task weights。论文中 T5 结果应标注为 auxiliary comparison，非完整 SPRD 实现。
+
 ### 5.3 Ablation Plan
 
 | 消融 | 配置 | 验证目标 |

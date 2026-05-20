@@ -295,6 +295,10 @@ class CausalLMDataCollator:
                 result["cl_cand_pos"] = self._collate_single(cl_cand_pos_features)
             if cl_cand_neg_features:
                 result["cl_cand_neg"] = self._collate_single(cl_cand_neg_features)
+            # P1-5: pass quality scores as tensor
+            cl_cand_quality = [f.get("cl_cand_quality", 1.0) for f in features if f.get("cl_cand_pos_input_ids") is not None]
+            if cl_cand_quality:
+                result["cl_cand_quality"] = torch.tensor(cl_cand_quality, dtype=torch.float)
 
         # CODI student group
         if any("codi_student_input_ids" in f for f in features):
@@ -1216,7 +1220,7 @@ class SPRDTrainer(CausalLMTrainer):
 
         Same text + candidate pair: positive (supported) vs negative (unsupported).
         L_rank = max(0, margin - s_pos + s_neg) where s = -loss.
-        Uses QualityScorer to weight negative by IE-specific quality signals.
+        Uses pre-computed quality scores from augmentation pipeline.
         """
         pos_inputs = inputs["cl_cand_pos"]
         neg_inputs = inputs["cl_cand_neg"]
@@ -1235,22 +1239,8 @@ class SPRDTrainer(CausalLMTrainer):
         gc.collect()
         torch.cuda.empty_cache()
 
-        # Quality scoring: decode neg labels to get the verification target text,
-        # score it with QualityScorer for loss-based quality weighting
-        quality_scores = None
-        try:
-            neg_labels = neg_inputs.get("labels")
-            if neg_labels is not None:
-                # Decode the first non-masked label sequence
-                for i in range(neg_labels.size(0)):
-                    valid = neg_labels[i][neg_labels[i] != -100]
-                    if valid.numel() > 0:
-                        neg_text = self._tok.decode(valid, skip_special_tokens=True)
-                        q_score = self.quality_scorer.score(neg_text)
-                        quality_scores = torch.tensor([q_score], device=neg_loss.device)
-                        break
-        except Exception:
-            pass
+        # P1-5: Use pre-computed quality scores from augmentation pipeline
+        quality_scores = inputs.get("cl_cand_quality")
 
         return compute_contrastive_loss(
             pos_loss, neg_loss.unsqueeze(0),

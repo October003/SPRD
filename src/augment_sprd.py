@@ -46,12 +46,32 @@ def load_schema_from_config(config_path: str = None, data: list = None) -> dict:
     return load_schema(config_path=config_path, data=data)
 
 
-def get_task_type(sample: Dict) -> str:
+def infer_primary_task_type(sample: Dict) -> str:
+    """Infer the primary task type for a sample.
+
+    NOTE: Do not use for SPRD augmentation — SPRD expands both NER and RE tasks.
+    This is only for legacy single-task flows.
+    """
     return "re" if sample.get("relations") else "ner"
 
 
 def _normalize_text(text: str) -> str:
     return re.sub(r'\s+', ' ', text.strip().lower())
+
+
+def _parse_typed_span_for_verify(value: str) -> Tuple[str, str]:
+    """Parse '晋谷21号 ([TYPE] VAR)' into ('晋谷21号', 'VAR').
+
+    LLM verification output for RE uses typed spans in [HEAD]/[TAIL]:
+      [HEAD] 晋谷21号 ([TYPE] VAR)
+    Candidate meta stores plain text: head = '晋谷21号'.
+    This function strips the ([TYPE] xxx) suffix for comparison.
+    """
+    value = value.strip()
+    m = re.match(r'(.*?)\s*\(\[TYPE\]\s*(.*?)\)', value)
+    if m:
+        return m.group(1).strip(), m.group(2).strip()
+    return value, ""
 
 
 
@@ -178,14 +198,32 @@ def verify_candidates(
                     bh = re.search(r'\[HEAD\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
                     br = re.search(r'\[RELATION\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
                     bt = re.search(r'\[TAIL\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-                    if (bh and br and bt
-                            and bh.group(1).strip().lower() == h
-                            and br.group(1).strip().lower() == r
-                            and bt.group(1).strip().lower() == t):
-                        supp = _extract_tag(block, "SUPPORTED")
-                        actual = supp[0].strip().lower() if supp else None
-                        matched_indices.add(j)
-                        break
+                    if bh and br and bt:
+                        # Parse typed span: '晋谷21号 ([TYPE] VAR)' -> ('晋谷21号', 'VAR')
+                        bh_text, bh_type = _parse_typed_span_for_verify(bh.group(1))
+                        bt_text, bt_type = _parse_typed_span_for_verify(bt.group(1))
+                        text_match = (bh_text.strip().lower() == h
+                                      and br.group(1).strip().lower() == r
+                                      and bt_text.strip().lower() == t)
+                        # P1-2: Multi-layer matching
+                        # Layer 1: exact match (text + type)
+                        cand_ht = cand.get("head_type", "").strip().lower()
+                        cand_tt = cand.get("tail_type", "").strip().lower()
+                        type_match = (
+                            (not bh_type or not cand_ht or bh_type.lower() == cand_ht)
+                            and (not bt_type or not cand_tt or bt_type.lower() == cand_tt)
+                        )
+                        if text_match and type_match:
+                            supp = _extract_tag(block, "SUPPORTED")
+                            actual = supp[0].strip().lower() if supp else None
+                            matched_indices.add(j)
+                            break
+                        # Layer 2: relaxed match (text only, skip type check)
+                        if text_match:
+                            supp = _extract_tag(block, "SUPPORTED")
+                            actual = supp[0].strip().lower() if supp else None
+                            matched_indices.add(j)
+                            break
 
             if actual is not None and actual == expected:
                 correct += 1
@@ -612,10 +650,11 @@ def generate_multi_teacher_candidates(
     temperatures: Optional[List[float]] = None,
     schema: dict = None,
 ) -> List[str]:
-    """Generate candidates from multiple teachers for later purification.
+    """DEPRECATED: Use augment_one_task_with_multi_teachers() instead.
 
-    Each teacher generates schema evidence independently with different temperatures.
-    Returns list of evidence strings (one per teacher).
+    Old multi-teacher evidence sampling. The main pipeline now uses
+    augment_one_task_with_multi_teachers() which handles evidence,
+    verification, purification, and contrastive candidates together.
     """
     if temperatures is None:
         temperatures = [0.6, 1.0]  # default: lower and higher temperature for diversity
@@ -702,10 +741,25 @@ def _build_verify_examples(
                     block_rel = re.search(r'\[RELATION\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
                     block_tail = re.search(r'\[TAIL\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
                     if block_head and block_rel and block_tail:
-                        bh = block_head.group(1).strip().lower()
-                        br = block_rel.group(1).strip().lower()
-                        bt = block_tail.group(1).strip().lower()
-                        if bh == head and br == rel and bt == tail:
+                        # Parse typed span: '晋谷21号 ([TYPE] VAR)' -> ('晋谷21号', 'VAR')
+                        bh_text, bh_type = _parse_typed_span_for_verify(block_head.group(1))
+                        bt_text, bt_type = _parse_typed_span_for_verify(block_tail.group(1))
+                        text_match = (bh_text.strip().lower() == head
+                                      and block_rel.group(1).strip().lower() == rel
+                                      and bt_text.strip().lower() == tail)
+                        # P1-2: Multi-layer matching
+                        cand_ht = cand.get("head_type", "").strip().lower()
+                        cand_tt = cand.get("tail_type", "").strip().lower()
+                        type_match = (
+                            (not bh_type or not cand_ht or bh_type.lower() == cand_ht)
+                            and (not bt_type or not cand_tt or bt_type.lower() == cand_tt)
+                        )
+                        if text_match and type_match:
+                            matched_block = block
+                            matched_indices.add(j)
+                            break
+                        # Relaxed: text only
+                        if text_match:
                             matched_block = block
                             matched_indices.add(j)
                             break
@@ -870,19 +924,38 @@ def augment_one_task_with_multi_teachers(
         relation_constraints=relation_constraints,
     )
 
-    # Module D extension: Candidate Discovery — generate candidates without gold labels
-    # Discovered false positives become additional hard negatives for contrastive learning
-    discovery_client = teachers[0] if teachers else None
-    if discovery_client:
-        _, discovered = generate_discovered_candidates(discovery_client, sample, task_type, schema=schema)
+    # Module D extension: Multi-teacher Candidate Discovery
+    # Each teacher independently discovers candidates from text + schema (no gold labels).
+    # Discovered false positives that appear in multiple teachers are stronger negatives.
+    if teachers:
+        all_discovered = []
+        for ti, teacher in enumerate(teachers):
+            t_name = teacher_names[ti] if ti < len(teacher_names) else f"teacher_{ti}"
+            try:
+                _, discovered = generate_discovered_candidates(teacher, sample, task_type, schema=schema)
+                all_discovered.append(discovered)
+            except Exception as e:
+                logger.warning(f"[{t_name}] Discovery failed: {e}")
+
+        # Aggregate: find false positives across teachers
         gold_items = sample.get("entities", []) if task_type == "ner" else sample.get("relations", [])
-        fp_negatives = find_false_positive_negatives(discovered, gold_items, task_type)
-        for fp in fp_negatives:
-            purified["contrastive_candidates"].append({
-                "positive": None,
-                "negative": fp,
-                "source": "discovery_false_positive",
-            })
+        if all_discovered:
+            # Use the union of all teachers' false positives
+            seen_keys = set()
+            for discovered in all_discovered:
+                fp_negatives = find_false_positive_negatives(discovered, gold_items, task_type)
+                for fp in fp_negatives:
+                    if task_type == "ner":
+                        key = (_normalize_text(fp.get("text", "")), fp.get("label", ""))
+                    else:
+                        key = (_normalize_text(fp.get("head", "")), fp.get("label", ""), _normalize_text(fp.get("tail", "")))
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        purified["contrastive_candidates"].append({
+                            "positive": None,
+                            "negative": fp,
+                            "source": "discovery_false_positive",
+                        })
 
     # Build result
     result = dict(sample)
