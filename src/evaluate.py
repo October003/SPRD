@@ -30,18 +30,35 @@ def evaluate_model(
     is_causal = model_type == "causal"
 
     logger.info(f"Loading model from {model_path} (model_type={model_type})")
-    config = AutoConfig.from_pretrained(model_path)
-    tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False)
+
+    # Detect LoRA adapter
+    is_lora = os.path.exists(os.path.join(model_path, "adapter_config.json"))
+
+    if is_lora:
+        from peft import PeftConfig, PeftModel
+        peft_cfg = PeftConfig.from_pretrained(model_path)
+        base_model_name = peft_cfg.base_model_name_or_path
+        logger.info(f"Detected LoRA adapter, loading base model: {base_model_name}")
+        tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False)
+        if is_causal:
+            base_model = AutoModelForCausalLM.from_pretrained(base_model_name)
+        else:
+            base_model = AutoModelForSeq2SeqLM.from_pretrained(base_model_name)
+        model = PeftModel.from_pretrained(base_model, model_path)
+        model = model.to(device)
+    else:
+        config = AutoConfig.from_pretrained(model_path)
+        tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=False)
+        if is_causal:
+            model = AutoModelForCausalLM.from_pretrained(model_path, config=config).to(device)
+        else:
+            model = AutoModelForSeq2SeqLM.from_pretrained(model_path, config=config).to(device)
 
     if is_causal:
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         tokenizer.padding_side = "left"
 
-    if is_causal:
-        model = AutoModelForCausalLM.from_pretrained(model_path, config=config).to(device)
-    else:
-        model = AutoModelForSeq2SeqLM.from_pretrained(model_path, config=config).to(device)
     model.eval()
 
     # Detect chat template for CausalLM

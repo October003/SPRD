@@ -501,6 +501,11 @@ def main():
             dataset[split] = dataset[split].select(range(min(limit, len(dataset[split]))))
 
     # Load augmented data if available
+    if getattr(cfg, 'sprd_enabled', False) and cfg.augmented_path and not os.path.exists(cfg.augmented_path):
+        raise FileNotFoundError(
+            f"SPRD enabled but augmented_path not found: {cfg.augmented_path}. "
+            "Run src/augment_sprd.py first to generate augmented training data."
+        )
     if cfg.augmented_path and os.path.exists(cfg.augmented_path):
         logger.info(f"Loading augmented data from {cfg.augmented_path}")
         augmented = load_augmented(cfg.augmented_path)

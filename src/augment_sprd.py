@@ -450,9 +450,14 @@ def _build_verify_examples(
 
     Each example: verify_input = text + candidate, verify_target = [SUPPORTED] Yes/No + [EVIDENCE] + [ERROR_TYPE]
     """
-    supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification_text, re.IGNORECASE)
-    evidence_spans = re.findall(r'\[EVIDENCE\]\s*(.*?)(?=\[|$)', verification_text, re.IGNORECASE)
-    error_types = re.findall(r'\[ERROR_TYPE\]\s*(\w+)', verification_text, re.IGNORECASE)
+    def _extract_tag(text, tag):
+        return [m.group(1).strip() for m in re.finditer(
+            rf'\[{tag}\]\s*(.*?)(?=\n\[|$)', text, re.IGNORECASE | re.DOTALL
+        )]
+
+    supported_tags = _extract_tag(verification_text, "SUPPORTED")
+    evidence_spans = _extract_tag(verification_text, "EVIDENCE")
+    error_types = _extract_tag(verification_text, "ERROR_TYPE")
 
     if not candidate_meta:
         return []

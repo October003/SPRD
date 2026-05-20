@@ -181,7 +181,7 @@ class CausalLMDataCollator:
         # pred group - exclude all auxiliary task fields
         pred_features = []
         for f in features:
-            pf = {k: v for k, v in f.items() if not k.startswith(("expl_", "fr_", "br_", "vr_", "cl_pos_", "cl_neg_", "codi_student_", "task_type"))}
+            pf = {k: v for k, v in f.items() if not k.startswith(("expl_", "fr_", "br_", "vr_", "cl_pos_", "cl_neg_", "cl_cand_", "codi_student_", "task_type"))}
             pred_features.append(pf)
         result["pred"] = self._collate_single(pred_features)
 
