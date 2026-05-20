@@ -1,283 +1,485 @@
-"""Module A: Schema-aware Evidence Distillation prompts.
+"""Module A/B/C/D prompts for SPRD.
 
-IE-specific evidence format replacing generic CoT rationales.
-Evidence focuses on: span boundaries, triggers, schema validity, and textual grounding.
+This module defines schema-aware prompt templates used by src/augment_sprd.py:
+- Module A: evidence distillation for gold NER/RE labels
+- Module B: discriminative verification for candidate labels
+- Module D: candidate discovery and hard-negative explanations
 
-Schema is dynamically injected from configs/schema.yaml via format_relation_schema().
+The key design requirement is parser alignment: generated outputs must use stable
+block delimiters ([ENTITY] for NER, [HEAD] for RE) and stable field tags so that
+parse_evidence_entities(), parse_evidence_relations(), and verification block
+matching can recover one block per item.
 """
+
+from __future__ import annotations
+
+from typing import Any, Iterable
+
+
+# ---------------------------------------------------------------------------
+# Schema formatting helpers
+# ---------------------------------------------------------------------------
+
+_ENTITY_DESCRIPTIONS = {
+    "CROP": "crop species, crop names, or crop categories (e.g., 谷子, maize)",
+    "VAR": "crop varieties/cultivars/lines (e.g., 晋谷21号, Chang 7-2)",
+    "TRT": "phenotypic, agronomic, quality, yield, morphology, resistance, or physiological traits (e.g., 株高, 千粒重, 抗倒伏性)",
+    "GST": "growth stage or phenological period (e.g., 出苗期, 拔节期, flowering stage)",
+    "GENE": "genes or gene symbols (e.g., Waxy, Rht-B1)",
+    "QTL": "quantitative trait loci (e.g., qPH3.1)",
+    "MRK": "molecular markers (e.g., SSR-Xgwm20, SNP marker)",
+    "CHR": "chromosomes or chromosome regions (e.g., Chr1, chromosome 2H)",
+    "BM": "breeding methods or selection methods (e.g., 杂交育种, 回交, marker-assisted selection)",
+    "CROSS": "parent lines or cross combinations (e.g., A×B, female parent × male parent)",
+    "ABS": "abiotic stress (e.g., 干旱胁迫, 盐胁迫, low temperature)",
+    "BIS": "biotic stress (e.g., 螟虫, 蚜虫, disease/pathogen stress)",
+}
+
+
+def _as_sorted_list(value: Any) -> list[str]:
+    """Convert schema values into a deterministic list of strings."""
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        return sorted(str(k) for k in value.keys() if k is not None)
+    if isinstance(value, (set, list, tuple)):
+        return sorted(str(v) for v in value if v is not None)
+    return [str(value)]
+
+
+def _normalize_pattern(pattern: Any) -> tuple[list[str], list[str]]:
+    """Normalize relation constraint patterns into (heads, tails).
+
+    Supports the formats commonly used across schema.yaml variants:
+    - {"head": ["VAR"], "tail": ["BM"]}
+    - {"head_type": "VAR", "tail_type": "BM"}
+    - {"heads": [...], "tails": [...]}
+    - ["VAR", "BM"] or ("VAR", "BM")
+    """
+    if isinstance(pattern, dict):
+        heads = (
+            pattern.get("head")
+            or pattern.get("heads")
+            or pattern.get("head_type")
+            or pattern.get("head_types")
+            or pattern.get("subject")
+            or pattern.get("subject_types")
+        )
+        tails = (
+            pattern.get("tail")
+            or pattern.get("tails")
+            or pattern.get("tail_type")
+            or pattern.get("tail_types")
+            or pattern.get("object")
+            or pattern.get("object_types")
+        )
+        return _as_sorted_list(heads), _as_sorted_list(tails)
+
+    if isinstance(pattern, (list, tuple)) and len(pattern) >= 2:
+        return _as_sorted_list(pattern[0]), _as_sorted_list(pattern[1])
+
+    return [], []
+
+
+def _get_relation_constraints(schema: dict) -> dict:
+    """Read relation constraints from several schema naming conventions."""
+    return (
+        schema.get("relation_constraints")
+        or schema.get("allowed_patterns")
+        or schema.get("constraints")
+        or {}
+    )
+
+
+def _iter_relation_types(schema: dict) -> list[str]:
+    relation_types = _as_sorted_list(schema.get("relation_types"))
+    constraints = _get_relation_constraints(schema)
+    triggers = schema.get("triggers", {}) or {}
+
+    derived = set(relation_types)
+    if isinstance(constraints, dict):
+        derived.update(str(k) for k in constraints.keys())
+    if isinstance(triggers, dict):
+        derived.update(str(k) for k in triggers.keys())
+    return sorted(derived)
+
+
+def _pattern_to_display(pattern: dict, rel: str) -> str:
+    """Format one exact pattern record for prompt display."""
+    head = str(pattern.get("head", "")).strip()
+    tail = str(pattern.get("tail", "")).strip()
+    if not head or not tail:
+        return ""
+    count = pattern.get("count", None)
+    status = pattern.get("status", "")
+    suffix = ""
+    if count is not None and int(count or 0) > 0:
+        suffix = f" ({int(count)}; {status})" if status else f" ({int(count)})"
+    elif status:
+        suffix = f" ({status})"
+    return f"{head} -> {tail}{suffix}"
+
+
+def _get_relation_patterns(schema: dict, rel: str) -> list[dict]:
+    """Read canonical frequency-aware relation patterns if available."""
+    rel_patterns = schema.get("relation_patterns") or {}
+    entry = rel_patterns.get(rel) or rel_patterns.get(str(rel).upper()) or {}
+    patterns = entry.get("patterns", []) if isinstance(entry, dict) else []
+    return [p for p in patterns if isinstance(p, dict)]
 
 
 def format_relation_schema(schema: dict) -> str:
-    """Format relation schema for prompt injection.
+    """Format relation schema priors for prompt injection.
 
-    Args:
-        schema: dict from schema.py with keys:
-            - relation_types: set of relation type strings
-            - relation_constraints: {rel: [{"head": [...], "tail": [...]}]}
-            - triggers: {rel: [trigger_words]}
-
-    Returns:
-        Formatted string describing all relation types and their constraints.
+    For MGBIE/SPRD, relation labels are hard constraints, while concrete
+    head_type-relation-tail_type combinations are frequency-aware priors. The
+    prompt should therefore show common patterns without implying that rare
+    observed combinations are impossible.
     """
-    lines = []
-    relation_types = schema.get("relation_types", set())
-    constraints = schema.get("relation_constraints", {})
-    triggers = schema.get("triggers", {})
+    if not schema:
+        return ""
 
-    for rel in sorted(relation_types):
-        patterns = constraints.get(rel, [])
-        pattern_strs = []
-        for p in patterns:
-            heads = "/".join(sorted(p.get("head", [])))
-            tails = "/".join(sorted(p.get("tail", [])))
-            pattern_strs.append(f"{heads}→{tails}")
+    constraints = _get_relation_constraints(schema)
+    triggers = schema.get("triggers", {}) or {}
+    policy = schema.get("schema_policy", {}) or {}
+    top_k = int(policy.get("prompt_top_k", 10) or 10)
+    lines: list[str] = []
 
-        trigger_words = triggers.get(rel, [])
-        trigger_str = ", ".join(trigger_words) if trigger_words else ""
+    for rel in _iter_relation_types(schema):
+        canonical_patterns = _get_relation_patterns(schema, rel)
+        pattern_strs: list[str] = []
 
-        line = f"{rel}: {'; '.join(pattern_strs) if pattern_strs else 'unconstrained'}"
-        if trigger_str:
-            line += f"  triggers: [{trigger_str}]"
+        if canonical_patterns:
+            # Show only the most frequent/common patterns. Dumping all 180 combos
+            # makes prompts too long and encourages brittle memorization.
+            sorted_patterns = sorted(
+                canonical_patterns,
+                key=lambda p: (-int(p.get("count", 0) or 0), str(p.get("head", "")), str(p.get("tail", ""))),
+            )
+            for p in sorted_patterns[:top_k]:
+                s = _pattern_to_display(p, rel)
+                if s:
+                    pattern_strs.append(s)
+            total_patterns = len(sorted_patterns)
+            if total_patterns > top_k:
+                pattern_strs.append(f"... plus {total_patterns - top_k} rare/observed patterns")
+        else:
+            raw_patterns = constraints.get(rel, []) if isinstance(constraints, dict) else []
+            if isinstance(raw_patterns, dict):
+                raw_patterns = [raw_patterns]
+            for pattern in raw_patterns or []:
+                heads, tails = _normalize_pattern(pattern)
+                if heads and tails:
+                    pattern_strs.append(f"{'/'.join(heads)} -> {'/'.join(tails)}")
+
+        trigger_words = _as_sorted_list(triggers.get(rel)) if isinstance(triggers, dict) else []
+        line = f"{rel}: common schema priors: {'; '.join(pattern_strs) if pattern_strs else 'label-only'}"
+        if trigger_words:
+            line += f" | typical triggers: {', '.join(trigger_words)}"
+        line += " | policy: relation label is hard; listed patterns are priors, and rare observed patterns may be valid only with explicit textual support."
         lines.append(line)
 
     return "\n".join(lines)
 
-
 def format_entity_types(schema: dict) -> str:
     """Format entity types for prompt injection.
 
-    Args:
-        schema: dict from schema.py with 'entity_types' as set or dict.
-
-    Returns:
-        Formatted string listing entity types with descriptions.
+    Supports either:
+    - {"entity_types": {"VAR", "GENE"}}
+    - {"entity_types": {"VAR": "variety description", ...}}
+    - {"entity_descriptions": {"VAR": "..."}}
     """
-    entity_types = schema.get("entity_types", set())
-
-    # Entity type descriptions (hardcoded domain knowledge)
-    ENTITY_DESCRIPTIONS = {
-        "CROP": "crop species (e.g., 谷子, maize)",
-        "VAR": "crop varieties/cultivars (e.g., 晋谷21号)",
-        "TRT": "phenotypic, agronomic, quality, yield, morphology, resistance or physiological traits (e.g., 株高, 千粒重, 抗倒伏性)",
-        "GST": "growth stage / phenological period (e.g., 出苗期, 拔节期)",
-        "GENE": "genes or gene symbols (e.g., Waxy, Rht-B1)",
-        "QTL": "quantitative trait loci (e.g., qPH3.1)",
-        "MRK": "molecular markers (e.g., SSR-Xgwm20)",
-        "CHR": "chromosomes (e.g., Chr1, Chr2)",
-        "BM": "breeding methods (e.g., 杂交育种, 回交)",
-        "CROSS": "parent lines or cross combinations (e.g., A×B)",
-        "ABS": "abiotic stress (e.g., 干旱胁迫, 盐胁迫)",
-        "BIS": "biotic stress (e.g., 螟虫, 蚜虫)",
-    }
+    entity_types = schema.get("entity_types", set()) if schema else set()
+    schema_desc = schema.get("entity_descriptions", {}) if schema else {}
 
     if isinstance(entity_types, dict):
-        types = sorted(entity_types.keys())
+        types = sorted(str(k) for k in entity_types.keys())
     else:
-        types = sorted(entity_types)
+        types = _as_sorted_list(entity_types)
 
-    lines = []
+    lines: list[str] = []
     for etype in types:
-        desc = ENTITY_DESCRIPTIONS.get(etype, "")
+        custom_desc = ""
+        if isinstance(entity_types, dict):
+            raw = entity_types.get(etype)
+            if isinstance(raw, str):
+                custom_desc = raw
+            elif isinstance(raw, dict):
+                custom_desc = raw.get("description", "") or raw.get("desc", "")
+        if not custom_desc and isinstance(schema_desc, dict):
+            custom_desc = str(schema_desc.get(etype, ""))
+
+        desc = custom_desc or _ENTITY_DESCRIPTIONS.get(etype, "")
         lines.append(f"{etype} — {desc}" if desc else etype)
+
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Module A: schema-aware evidence distillation
+# ---------------------------------------------------------------------------
+
 SCHEMA_EVIDENCE_PROMPTS = {
-    "ner": """You are an expert named entity recognizer in the agricultural/biological domain.
+    "ner": """You are an expert named entity recognizer in the agricultural and biological breeding domain.
 
-Task: Given a text and its gold-annotated entities, generate IE-specific structured evidence for each entity.
+Task: Given a text and its gold-annotated entities, generate IE-specific structured evidence for each gold entity.
 
-Text: {text}
+Text:
+{text}
 
 Gold entities:
 {linearized}
 
-ALLOWED entity types:
+Allowed entity types:
 {entity_types_description}
 
-For EACH gold entity, generate structured evidence in EXACTLY this format:
+Output rules:
+- Output exactly one block for each gold entity, in the same order as the gold list.
+- Copy the entity text and type exactly from the gold list.
+- Do not add, remove, merge, split, or rename entities.
+- Evidence must be grounded in the text. Do not use generic chain-of-thought.
+- Do not use markdown bullets, tables, code fences, or extra headings.
+
+For each gold entity, use exactly this format:
 
 [ENTITY] <entity text>
 [TYPE] <entity type>
 [EVIDENCE_SPAN] <exact continuous span from text where this entity appears>
-[CONTEXT_TRIGGER] <key words/phrases in surrounding context that signal this entity type>
-[BOUNDARY_REASON] <why the entity boundary is correct (e.g., "complete gene name with species prefix", "includes cultivar number suffix")>
-[SCHEMA_NOTE] <brief domain knowledge justifying this type assignment>
+[CONTEXT_TRIGGER] <surrounding words or phrases that signal this entity type>
+[BOUNDARY_REASON] <why this span boundary is correct>
+[SCHEMA_NOTE] <brief domain/schema justification for this type>
+""",
 
-Process all entities. Do NOT add or remove any entities.""",
+    "re": """You are an expert relation extractor in the agricultural and biological breeding domain.
 
-    "re": """You are an expert relation extractor in the agricultural/biological domain.
+Task: Given a text and its gold-annotated relation triples, generate IE-specific structured evidence for each gold triple.
 
-Task: Given a text and its gold-annotated relation triples, generate IE-specific structured evidence for each triple.
-
-Text: {text}
+Text:
+{text}
 
 Gold triples:
 {linearized}
 
-ALLOWED entity types: {entity_types_flat}
-ALLOWED relation types and schema constraints:
+Allowed entity types:
+{entity_types_flat}
+
+Allowed relation types and schema priors:
 {schema_description}
 
-For EACH gold triple, generate structured evidence in EXACTLY this format:
+Output rules:
+- Output exactly one block for each gold triple, in the same order as the gold list.
+- Copy head, relation, tail, and entity types exactly from the gold list.
+- Do not add, remove, merge, split, or rename triples.
+- Evidence must cite the shortest sentence/span that supports the relation.
+- Schema prior/commonality alone is not enough: the text must explicitly support the relation.
+- Do not use markdown bullets, tables, code fences, or extra headings.
+
+For each gold triple, use exactly this format:
 
 [HEAD] <subject> ([TYPE] <head_type>)
 [RELATION] <relation>
 [TAIL] <object> ([TYPE] <tail_type>)
 [EVIDENCE_SENTENCE] <exact sentence or span from text supporting this relation>
-[TRIGGER] <the key word/phrase that signals this relation (e.g., "采用", "具有", "影响", "定位于", "属于")>
-[SCHEMA] <head_type>-<relation>-<tail_type> and brief justification>
-[HEAD_ROLE] <role of subject in this relation context>
-[TAIL_ROLE] <role of object in this relation context>
-
-Process all triples. Do NOT add or remove any triples.""",
+[TRIGGER] <key word or phrase that signals this relation>
+[SCHEMA] <head_type>-<relation>-<tail_type>; schema status/commonality and brief justification
+[HEAD_ROLE] <role of the subject in this relation>
+[TAIL_ROLE] <role of the object in this relation>
+""",
 }
 
 
+# ---------------------------------------------------------------------------
+# Module B: discriminative verification prompts
+# ---------------------------------------------------------------------------
+
 VERIFICATION_PROMPTS = {
-    "ner": """You are an expert named entity recognizer in the agricultural/biological domain.
+    "ner": """You are an expert named entity recognizer in the agricultural and biological breeding domain.
 
-Task: Verify whether each candidate entity annotation is CORRECT.
+Task: Verify whether each candidate entity annotation is correct.
 
-Text: {text}
+Text:
+{text}
 
 Candidate entities to verify:
 {candidates}
 
-CRITICAL: A candidate is "supported" ONLY IF BOTH conditions are met:
-1. The entity text appears as a contiguous span in the text
-2. The entity TYPE correctly describes what that span refers to
+Decision rule:
+A candidate is [SUPPORTED] Yes only if BOTH conditions hold:
+1. The candidate entity text appears as an exact contiguous span in the text.
+2. The candidate entity type correctly describes that span in this context.
 
-If the entity text exists in the text but the TYPE is wrong, output [SUPPORTED] No with [ERROR_TYPE] wrong_type.
-If the entity text does not appear in the text, output [SUPPORTED] No with [ERROR_TYPE] hallucinated.
+Use [SUPPORTED] No when:
+- the text appears but the type is wrong -> [ERROR_TYPE] wrong_type
+- the text is not an exact contiguous span -> [ERROR_TYPE] hallucinated
+- the proposed boundary is incomplete or over-extended -> [ERROR_TYPE] wrong_boundary
+- the context is insufficient to assign the proposed type -> [ERROR_TYPE] ambiguous
 
-For EACH candidate, determine if it is supported by the text and output in EXACTLY this format:
+Output rules:
+- Output exactly one block per candidate, in the same order as the candidate list.
+- Copy candidate text and type exactly from the candidate line.
+- Do not add new candidates.
+- Do not use markdown bullets, tables, code fences, or extra headings.
 
-[ENTITY] <entity text>
-[TYPE] <entity type>
+For each candidate, use exactly this format:
+
+[ENTITY] <candidate entity text>
+[TYPE] <candidate entity type>
 [SUPPORTED] <Yes or No>
 [EVIDENCE] <exact span from text, or "not found">
 [ERROR_TYPE] <none / wrong_boundary / wrong_type / hallucinated / ambiguous>
+""",
 
-Process all candidates.""",
+    "re": """You are an expert relation extractor in the agricultural and biological breeding domain.
 
-    "re": """You are an expert relation extractor in the agricultural/biological domain.
+Task: Verify whether each candidate relation triple is correct.
 
-Task: Verify whether each candidate relation triple is CORRECT.
-
-Text: {text}
+Text:
+{text}
 
 Candidate triples to verify:
 {candidates}
 
-ALLOWED relation types and schema constraints:
+Allowed relation types and schema priors:
 {schema_description}
 
-CRITICAL: A candidate triple is "supported" ONLY IF ALL conditions are met:
-1. Both head and tail entities appear in the text
-2. The text explicitly states a relationship between them
-3. The RELATION TYPE correctly describes the actual relationship in the text
-4. The entity types (head_type, tail_type) satisfy the schema constraints
+Decision rule:
+A candidate triple is [SUPPORTED] Yes only if ALL conditions hold:
+1. The head and tail entity texts appear in the text.
+2. The head_type and tail_type are correct in context.
+3. The relation label is allowed and the head_type-relation-tail_type combination is not schema-impossible. Rare observed combinations require explicit textual support.
+4. The text explicitly states the proposed relation between this exact head and tail.
 
-If the entities exist but the relation type is wrong, output [SUPPORTED] No with [ERROR_TYPE] wrong_relation.
-If the entity type combination violates schema, output [SUPPORTED] No with [ERROR_TYPE] schema_violation.
-If the text does not state this relationship, output [SUPPORTED] No with [ERROR_TYPE] unsupported.
+Important:
+- Schema prior/commonality is not sufficient; explicit textual support is required.
+- Entity co-occurrence is not sufficient.
+- If the pair exists but the relation type is wrong, use [ERROR_TYPE] wrong_relation.
+- Use [ERROR_TYPE] schema_violation only for invalid labels or truly unseen/schema-impossible type combinations; do not reject rare observed combinations solely because they are uncommon.
+- If the text does not explicitly state the relation, use [ERROR_TYPE] unsupported.
+- If either entity is not found in the text, use [ERROR_TYPE] hallucinated.
 
-For EACH candidate triple, determine if it is supported by the text and output in EXACTLY this format:
+Output rules:
+- Output exactly one block per candidate, in the same order as the candidate list.
+- Copy candidate head, relation, tail, head_type, and tail_type exactly from the candidate line.
+- Do not add new triples.
+- Do not use markdown bullets, tables, code fences, or extra headings.
 
-[HEAD] <subject> ([TYPE] <head_type>)
-[RELATION] <relation>
-[TAIL] <object> ([TYPE] <tail_type>)
+For each candidate triple, use exactly this format:
+
+[HEAD] <candidate subject> ([TYPE] <candidate head_type>)
+[RELATION] <candidate relation>
+[TAIL] <candidate object> ([TYPE] <candidate tail_type>)
 [SUPPORTED] <Yes or No>
-[EVIDENCE] <exact sentence supporting this, or "not supported">
-[SCHEMA_VALID] <Yes or No - does head_type-relation-tail_type satisfy schema constraints>
+[EVIDENCE] <exact sentence/span supporting this, or "not supported">
+[SCHEMA_VALID] <Yes or No>
+[SCHEMA_STATUS] <core / observed / rare / prior / label_only / unseen / invalid>
 [ERROR_TYPE] <none / wrong_relation / wrong_type / schema_violation / hallucinated / unsupported>
-
-Process all candidates.""",
+""",
 }
 
+
+# ---------------------------------------------------------------------------
+# Hard-negative explanation prompts
+# ---------------------------------------------------------------------------
 
 HARD_NEGATIVE_SCHEMA_PROMPTS = {
-    "ner": """You are an expert named entity recognizer in the agricultural/biological domain.
+    "ner": """You are an expert named entity recognizer in the agricultural and biological breeding domain.
 
-Task: Given a text and a WRONG entity annotation, explain why it is incorrect.
+Task: Given a text and a wrong entity annotation, explain why it is incorrect.
 
-Text: {text}
+Text:
+{text}
 
-Wrong annotation: [E] {entity_text} [T] {entity_type}
-Correct annotations: {correct_answer}
+Wrong annotation:
+[E] {entity_text} [T] {entity_type}
 
-Explain in 1-2 sentences why the wrong annotation is incorrect, focusing on:
-- Why the entity boundary is wrong, OR
-- Why the entity type is wrong, OR
-- Why this span is not an entity at all
+Correct annotations:
+{correct_answer}
+
+Write 1-2 concise sentences. Focus on the specific error: wrong type, wrong boundary, or unsupported/hallucinated span. Do not introduce new labels.
 
 Explanation:""",
 
-    "re": """You are an expert relation extractor in the agricultural/biological domain.
+    "re": """You are an expert relation extractor in the agricultural and biological breeding domain.
 
-Task: Given a text and a WRONG relation triple, explain why it is incorrect.
+Task: Given a text and a wrong relation triple, explain why it is incorrect.
 
-Text: {text}
+Text:
+{text}
 
-Wrong triple: [H] {head} [T] {head_type} [R] {relation} [O] {tail} [T] {tail_type}
-Correct triples: {correct_answer}
+Wrong triple:
+[H] {head} [T] {head_type} [R] {relation} [O] {tail} [T] {tail_type}
 
-Explain in 1-2 sentences why the wrong triple is incorrect, focusing on:
-- Why the relation type is wrong for this entity pair, OR
-- Why this violates schema constraints ({head_type}-{relation}-{tail_type}), OR
-- Why the text does not support this relation
+Correct triples:
+{correct_answer}
+
+Write 1-2 concise sentences. Focus on whether the error is wrong_relation, schema_violation, direction error, wrong entity pair, or unsupported by the text. Do not introduce new triples.
 
 Explanation:""",
 }
 
 
-# ============================================================
-# Candidate Discovery Prompts (for Module C / Module D)
-# ============================================================
-# These prompts generate candidates from text + schema WITHOUT gold labels.
-# Module C uses them for multi-teacher purification of discovered candidates.
-# Module D uses them for candidate-level contrastive learning.
+# ---------------------------------------------------------------------------
+# Module D: candidate discovery prompts
+# ---------------------------------------------------------------------------
 
 CANDIDATE_DISCOVERY_PROMPTS = {
-    "ner": """You are an expert named entity recognizer in the agricultural/biological domain.
+    "ner": """You are an expert named entity recognizer in the agricultural and biological breeding domain.
 
-Task: Extract ALL entities from the text. For each entity, provide structured evidence.
+Task: Extract all text-supported entities from the text and provide structured evidence.
 
-Text: {text}
+Text:
+{text}
 
-ALLOWED entity types:
+Allowed entity types:
 {entity_types_description}
 
-For EACH entity you find, output in EXACTLY this format:
+Extraction rules:
+- Extract only exact contiguous spans from the text.
+- Assign only allowed entity types.
+- Prefer complete entity names over partial spans.
+- Do not invent entities or normalize names that do not appear in the text.
+- If no valid entity is found, output exactly: [NO_ENTITY]
+- Do not use markdown bullets, tables, code fences, or extra headings.
+
+For each entity, use exactly this format:
 
 [ENTITY] <entity text>
 [TYPE] <entity type>
 [EVIDENCE_SPAN] <exact span from text>
 [CONTEXT_TRIGGER] <surrounding keywords that signal this entity>
 [CONFIDENCE] <high / medium / low>
+""",
 
-Extract all entities you can identify. Do NOT invent entities not supported by the text.""",
+    "re": """You are an expert relation extractor in the agricultural and biological breeding domain.
 
-    "re": """You are an expert relation extractor in the agricultural/biological domain.
+Task: Extract all text-supported relation triples from the text and provide structured evidence.
 
-Task: Extract ALL relation triples from the text. For each triple, provide structured evidence.
+Text:
+{text}
 
-Text: {text}
+Allowed entity types:
+{entity_types_flat}
 
-ALLOWED entity types: {entity_types_flat}
-ALLOWED relation types and schema constraints:
+Allowed relation types and schema priors:
 {schema_description}
 
-For EACH relation triple you find, output in EXACTLY this format:
+Extraction rules:
+- Extract only relations explicitly supported by the text.
+- Both head and tail entity texts must appear in the text.
+- The relation label must be allowed. Use common schema priors as guidance, but allow rare observed patterns only when the text explicitly supports them.
+- Entity co-occurrence is not enough; there must be a relation trigger or clear statement.
+- Do not invent relations or normalize entity names that do not appear in the text.
+- If no valid relation is found, output exactly: [NO_RELATION]
+- Do not use markdown bullets, tables, code fences, or extra headings.
+
+For each relation triple, use exactly this format:
 
 [HEAD] <subject> ([TYPE] <head_type>)
 [RELATION] <relation>
 [TAIL] <object> ([TYPE] <tail_type>)
-[EVIDENCE_SENTENCE] <exact sentence supporting this>
-[TRIGGER] <key word/phrase signaling this relation>
-[SCHEMA] <head_type>-<relation>-<tail_type> justification>
+[EVIDENCE_SENTENCE] <exact sentence/span supporting this>
+[TRIGGER] <key word or phrase signaling this relation>
+[SCHEMA] <head_type>-<relation>-<tail_type>; schema status/commonality and brief justification
 [CONFIDENCE] <high / medium / low>
-
-Extract all relations you can identify. Do NOT invent relations not supported by the text.""",
+""",
 }

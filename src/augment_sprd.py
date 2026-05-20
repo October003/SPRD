@@ -31,7 +31,7 @@ from prompts import (
 from purification import purify_multi_teacher_output, purify_teacher_outputs, parse_evidence_entities, parse_evidence_relations
 from schema import (
     DEFAULT_ENTITY_TYPES, DEFAULT_RELATION_TYPES, DEFAULT_RELATION_CONSTRAINTS,
-    load_schema, is_schema_valid, schema_score, get_legacy_constraints,
+    load_schema, is_schema_valid, schema_score, get_legacy_constraints, get_schema_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,6 +72,332 @@ def _parse_typed_span_for_verify(value: str) -> Tuple[str, str]:
     if m:
         return m.group(1).strip(), m.group(2).strip()
     return value, ""
+
+
+def _normalize_label(value: Any) -> str:
+    """Normalize schema labels / relation names for stable matching."""
+    return str(value or "").strip().lower()
+
+
+def _ner_key(candidate: Dict[str, Any]) -> Tuple[str, str]:
+    """Canonical NER key: entity text + entity type.
+
+    Do NOT match by entity text alone. A wrong-type negative often shares the
+    same span as a gold entity, so text-only matching can corrupt gold blocks.
+    """
+    return (
+        _normalize_text(str(candidate.get("text", ""))),
+        _normalize_label(candidate.get("label", "")),
+    )
+
+
+def _re_key(candidate: Dict[str, Any], include_types: bool = True) -> Tuple[str, ...]:
+    """Canonical RE key.
+
+    include_types=True is the strict key. include_types=False is the relaxed key
+    used only when the verifier omits typed spans. The relaxed key still includes
+    relation + tail, never head alone.
+    """
+    if include_types:
+        return (
+            _normalize_text(str(candidate.get("head", ""))),
+            _normalize_label(candidate.get("head_type", "")),
+            _normalize_label(candidate.get("label", "")),
+            _normalize_text(str(candidate.get("tail", ""))),
+            _normalize_label(candidate.get("tail_type", "")),
+        )
+    return (
+        _normalize_text(str(candidate.get("head", ""))),
+        _normalize_label(candidate.get("label", "")),
+        _normalize_text(str(candidate.get("tail", ""))),
+    )
+
+
+def _candidate_key(candidate: Dict[str, Any], task_type: str, include_types: bool = True) -> Tuple[str, ...]:
+    if task_type == "ner":
+        return _ner_key(candidate)
+    return _re_key(candidate, include_types=include_types)
+
+
+def _extract_tags(text: str, tag: str) -> List[str]:
+    """Extract all values for a structured tag such as [SUPPORTED]."""
+    return [
+        m.group(1).strip()
+        for m in re.finditer(
+            rf'\[{re.escape(tag)}\]\s*(.*?)(?=\n\[|$)',
+            text or "",
+            re.IGNORECASE | re.DOTALL,
+        )
+    ]
+
+
+def _extract_first_tag(text: str, tag: str, default: str = "") -> str:
+    values = _extract_tags(text, tag)
+    return values[0] if values else default
+
+
+def _replace_or_append_tag(block: str, tag: str, value: str) -> str:
+    """Replace the first tag value in a block, or append it if absent."""
+    pattern = rf'\[{re.escape(tag)}\]\s*(.*?)(?=\n\[|$)'
+    repl = f'[{tag}] {value}'
+    if re.search(pattern, block, flags=re.IGNORECASE | re.DOTALL):
+        return re.sub(pattern, repl, block, count=1, flags=re.IGNORECASE | re.DOTALL)
+    sep = "" if block.endswith("\n") else "\n"
+    return f"{block}{sep}{repl}"
+
+
+def _split_verification_blocks(verification: str, task_type: str) -> List[str]:
+    """Split LLM verifier output into candidate-level blocks."""
+    if not verification:
+        return []
+    if task_type == "ner":
+        blocks = re.split(r'(?=\[ENTITY\])', verification)
+        return [b.strip() for b in blocks if b.strip() and re.search(r'\[ENTITY\]', b, re.IGNORECASE)]
+    blocks = re.split(r'(?=\[HEAD\])', verification)
+    return [b.strip() for b in blocks if b.strip() and re.search(r'\[HEAD\]', b, re.IGNORECASE)]
+
+
+def _block_key(block: str, task_type: str, include_types: bool = True) -> Optional[Tuple[str, ...]]:
+    """Return the canonical key represented by a verification block."""
+    if task_type == "ner":
+        ent = _extract_first_tag(block, "ENTITY")
+        typ = _extract_first_tag(block, "TYPE")
+        if not ent or not typ:
+            return None
+        return _ner_key({"text": ent, "label": typ})
+
+    head_raw = _extract_first_tag(block, "HEAD")
+    rel = _extract_first_tag(block, "RELATION")
+    tail_raw = _extract_first_tag(block, "TAIL")
+    if not head_raw or not rel or not tail_raw:
+        return None
+
+    head_text, head_type = _parse_typed_span_for_verify(head_raw)
+    tail_text, tail_type = _parse_typed_span_for_verify(tail_raw)
+
+    return _re_key(
+        {
+            "head": head_text,
+            "head_type": head_type,
+            "label": rel,
+            "tail": tail_text,
+            "tail_type": tail_type,
+        },
+        include_types=include_types,
+    )
+
+
+def _block_matches_candidate(block: str, candidate: Dict[str, Any], task_type: str) -> bool:
+    """Robust block-to-candidate matching.
+
+    Matching rules:
+    - NER: text + type must both match.
+    - RE: head + relation + tail must match; types are checked when both sides
+      provide them. We do not relax to head-only matching.
+    """
+    if task_type == "ner":
+        return _block_key(block, "ner") == _candidate_key(candidate, "ner")
+
+    block_relaxed = _block_key(block, "re", include_types=False)
+    cand_relaxed = _candidate_key(candidate, "re", include_types=False)
+    if block_relaxed != cand_relaxed:
+        return False
+
+    # If both block and candidate provide types, require them to agree.
+    block_strict = _block_key(block, "re", include_types=True)
+    cand_strict = _candidate_key(candidate, "re", include_types=True)
+    if block_strict is None:
+        return True
+
+    block_head_type = block_strict[1]
+    block_tail_type = block_strict[4]
+    cand_head_type = cand_strict[1]
+    cand_tail_type = cand_strict[4]
+
+    if block_head_type and cand_head_type and block_head_type != cand_head_type:
+        return False
+    if block_tail_type and cand_tail_type and block_tail_type != cand_tail_type:
+        return False
+    return True
+
+
+def _find_matching_block(
+    blocks: List[str],
+    candidate: Dict[str, Any],
+    task_type: str,
+    matched_indices: Optional[Set[int]] = None,
+) -> Tuple[Optional[int], Optional[str]]:
+    """Find the first unmatched verification block that corresponds to candidate."""
+    matched_indices = matched_indices or set()
+    for j, block in enumerate(blocks):
+        if j in matched_indices:
+            continue
+        if _block_matches_candidate(block, candidate, task_type):
+            return j, block
+    return None, None
+
+
+def _negative_error_type(negative_type: str) -> str:
+    """Map negative generation strategy to verifier error_type."""
+    return {
+        "wrong_type": "wrong_type",
+        "wrong_boundary": "wrong_boundary",
+        "wrong_relation": "wrong_relation",
+        "schema_violation": "schema_violation",
+        "schema_unseen": "schema_violation",
+        "schema_invalid_label": "schema_violation",
+        "schema_valid_hard": "unsupported",
+        "schema_valid_unsupported": "unsupported",
+        "rare_schema_valid": "unsupported",
+        "head_tail_swap": "wrong_relation",
+        "cross_entity": "unsupported",
+        "false_positive": "unsupported",
+        "hallucinated": "hallucinated",
+    }.get(str(negative_type or "").strip(), "unsupported")
+
+
+def _schema_for_status(
+    schema: Optional[Dict[str, Any]] = None,
+    entity_types: Optional[Set[str]] = None,
+    relation_types: Optional[Set[str]] = None,
+    relation_constraints: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a schema object for get_schema_status() from either full schema or legacy pieces."""
+    if schema:
+        return schema
+    return {
+        "entity_types": set(entity_types or DEFAULT_ENTITY_TYPES),
+        "relation_types": set(relation_types or DEFAULT_RELATION_TYPES),
+        "relation_constraints": relation_constraints or DEFAULT_RELATION_CONSTRAINTS,
+    }
+
+
+def _is_positive_schema_status(status: str) -> bool:
+    """Statuses that can be used as schema-valid hard negatives."""
+    return str(status or "").lower() in {"core", "observed", "rare", "prior", "label_only"}
+
+
+def _relation_status(candidate: Dict[str, Any], schema: Dict[str, Any]) -> str:
+    return get_schema_status(
+        candidate.get("head_type", ""),
+        candidate.get("label", ""),
+        candidate.get("tail_type", ""),
+        schema,
+    )
+
+
+def _candidate_to_string(candidate: Dict[str, Any], task_type: str) -> str:
+    if task_type == "ner":
+        return f"[E] {candidate.get('text', '')} [T] {candidate.get('label', '')}"
+    return (
+        f"[H] {candidate.get('head', '')} [T] {candidate.get('head_type', '')} "
+        f"[R] {candidate.get('label', '')} [O] {candidate.get('tail', '')} "
+        f"[T] {candidate.get('tail_type', '')}"
+    )
+
+
+def _pick_positive_for_negative(
+    gold_items: List[Dict[str, Any]],
+    negative: Dict[str, Any],
+    task_type: str,
+) -> Optional[Dict[str, Any]]:
+    """Pick a reasonable positive candidate for a discovered false positive.
+
+    This makes Module D candidate-level contrastive pairs directly consumable:
+    positive: text + correct_candidate -> Yes
+    negative: text + wrong_candidate   -> No
+    """
+    if not gold_items:
+        return None
+
+    if task_type == "ner":
+        neg_text = _normalize_text(str(negative.get("text", "")))
+        for gold in gold_items:
+            if _normalize_text(str(gold.get("text", ""))) == neg_text:
+                return gold
+        return gold_items[0]
+
+    neg_pair = (
+        _normalize_text(str(negative.get("head", ""))),
+        _normalize_text(str(negative.get("tail", ""))),
+    )
+    for gold in gold_items:
+        gold_pair = (
+            _normalize_text(str(gold.get("head", ""))),
+            _normalize_text(str(gold.get("tail", ""))),
+        )
+        if gold_pair == neg_pair:
+            return gold
+    return gold_items[0]
+
+
+def _verification_status_by_candidate(
+    verification: str,
+    candidate_meta: List[Dict[str, Any]],
+    task_type: str,
+) -> List[Optional[str]]:
+    """Return raw verifier labels aligned to candidate_meta.
+
+    Values are 'yes', 'no', or None when no matching block exists.
+    """
+    blocks = _split_verification_blocks(verification, task_type)
+    statuses: List[Optional[str]] = []
+    matched_indices: Set[int] = set()
+
+    for meta in candidate_meta or []:
+        cand = meta.get("candidate", {})
+        idx, block = _find_matching_block(blocks, cand, task_type, matched_indices)
+        if block is None or idx is None:
+            statuses.append(None)
+            continue
+        matched_indices.add(idx)
+        supp = _extract_first_tag(block, "SUPPORTED")
+        statuses.append(supp.strip().lower() if supp else None)
+
+    return statuses
+
+
+def _compute_verification_consistency(
+    verification: str,
+    candidate_meta: List[Dict[str, Any]],
+    task_type: str,
+) -> bool:
+    """Check whether raw verification agrees with expected labels."""
+    if not candidate_meta:
+        supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification or "", re.IGNORECASE)
+        return bool(supported_tags) and all(t.lower() == "yes" for t in supported_tags)
+
+    statuses = _verification_status_by_candidate(verification, candidate_meta, task_type)
+    if len(statuses) != len(candidate_meta):
+        return False
+
+    for meta, actual in zip(candidate_meta, statuses):
+        if actual is None:
+            return False
+        expected = meta.get("expected", "yes").strip().lower()
+        if actual != expected:
+            return False
+    return True
+
+
+def _build_teacher_names(teachers: List[Any]) -> List[str]:
+    names = []
+    for i, teacher in enumerate(teachers or []):
+        cfg = getattr(teacher, "cfg", None)
+        names.append(getattr(cfg, "name", f"teacher_{i}") if cfg else f"teacher_{i}")
+    return names
+
+
+def _str2bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    value = str(value).strip().lower()
+    if value in {"yes", "true", "t", "1", "y"}:
+        return True
+    if value in {"no", "false", "f", "0", "n"}:
+        return False
+    raise argparse.ArgumentTypeError(f"Boolean value expected, got: {value}")
+
 
 
 
@@ -123,67 +449,45 @@ def generate_schema_evidence(
 # ============================================================
 
 def _fix_verification_for_negatives(verification: str, candidate_meta: List[Dict], task_type: str) -> str:
-    """Post-process verification output to correct LLM mistakes for negative candidates.
+    """Correct only one class of verifier error: negative candidate marked Yes.
 
-    When LLM outputs [SUPPORTED] Yes for a negative candidate (expected=no),
-    replace with [SUPPORTED] No and appropriate error_type.
+    The old implementation matched NER negatives by entity text and RE negatives
+    by head text, which can accidentally flip gold candidates to No. This version
+    uses candidate-level keys:
+      - NER: text + label
+      - RE: head + relation + tail, with type checking when available
     """
-    if task_type == "ner":
-        blocks = re.split(r'(?=\[ENTITY\])', verification)
-        blocks = [b for b in blocks if b.strip()]
-    else:
-        blocks = re.split(r'(?=\[HEAD\])', verification)
-        blocks = [b for b in blocks if b.strip()]
+    if not verification or not candidate_meta:
+        return verification or ""
 
-    # Build a set of negative candidates that should be unsupported
-    neg_candidates = {}
-    for meta in candidate_meta:
-        expected = meta.get("expected", "yes").lower()
-        if expected != "no":
-            continue
+    blocks = _split_verification_blocks(verification, task_type)
+    if not blocks:
+        return verification
+
+    negative_meta = [
+        meta for meta in candidate_meta
+        if meta.get("expected", "yes").strip().lower() == "no"
+    ]
+
+    for meta in negative_meta:
         cand = meta.get("candidate", {})
-        neg_type = meta.get("negative_type", "")
-        if task_type == "ner":
-            key = cand.get("text", "").strip().lower()
-            neg_candidates[key] = neg_type
-        else:
-            key = cand.get("head", "").strip().lower()
-            neg_candidates[key] = neg_type
+        idx, block = _find_matching_block(blocks, cand, task_type)
+        if block is None or idx is None:
+            continue
 
-    # Fix blocks where LLM incorrectly said Yes for negative candidates
-    error_map = {
-        "wrong_type": "wrong_type",
-        "wrong_relation": "wrong_relation",
-        "schema_violation": "schema_violation",
-        "wrong_boundary": "wrong_boundary",
-    }
+        supported = _extract_first_tag(block, "SUPPORTED")
+        if supported.strip().lower() != "yes":
+            continue
 
-    for i, block in enumerate(blocks):
-        if task_type == "ner":
-            match = re.search(r'\[ENTITY\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-            if match:
-                key = match.group(1).strip().lower()
-                if key in neg_candidates:
-                    supp = re.search(r'\[SUPPORTED\]\s*(Yes|No)', block, re.IGNORECASE)
-                    if supp and supp.group(1).strip().lower() == "yes":
-                        new_err = error_map.get(neg_candidates[key], "unsupported")
-                        block = re.sub(r'\[SUPPORTED\]\s*Yes', '[SUPPORTED] No', block, count=1, flags=re.IGNORECASE)
-                        block = re.sub(r'\[ERROR_TYPE\]\s*\w+', f'[ERROR_TYPE] {new_err}', block, count=1, flags=re.IGNORECASE)
-                        blocks[i] = block
-        else:
-            head_match = re.search(r'\[HEAD\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-            if head_match:
-                bh_text, _ = _parse_typed_span_for_verify(head_match.group(1))
-                key = bh_text.strip().lower()
-                if key in neg_candidates:
-                    supp = re.search(r'\[SUPPORTED\]\s*(Yes|No)', block, re.IGNORECASE)
-                    if supp and supp.group(1).strip().lower() == "yes":
-                        new_err = error_map.get(neg_candidates[key], "unsupported")
-                        block = re.sub(r'\[SUPPORTED\]\s*Yes', '[SUPPORTED] No', block, count=1, flags=re.IGNORECASE)
-                        block = re.sub(r'\[ERROR_TYPE\]\s*\w+', f'[ERROR_TYPE] {new_err}', block, count=1, flags=re.IGNORECASE)
-                        blocks[i] = block
+        err = _negative_error_type(meta.get("negative_type", cand.get("negative_type", "")))
+        block = _replace_or_append_tag(block, "SUPPORTED", "No")
+        evidence = _extract_first_tag(block, "EVIDENCE")
+        if not evidence or evidence.strip().lower() in {"not found", "none", "n/a"}:
+            block = _replace_or_append_tag(block, "EVIDENCE", "not supported")
+        block = _replace_or_append_tag(block, "ERROR_TYPE", err)
+        blocks[idx] = block
 
-    return "".join(blocks)
+    return "\n".join(blocks)
 
 
 def verify_candidates(
@@ -194,18 +498,17 @@ def verify_candidates(
     candidate_meta: List[Dict] = None,
     schema: dict = None,
 ) -> Dict[str, Any]:
-    """Discriminative verification: check if candidates are supported by text.
+    """Discriminative verification: check whether candidates are supported.
 
-    Instead of generating new text (RevThink backward), we verify candidates
-    against the original text. Output: supported/not + evidence + error_type.
-
-    Consistency is determined by:
-    - Gold candidates expected = supported (Yes)
-    - Negative candidates expected = unsupported (No)
+    The returned is_consistent is based on raw verifier output after correcting
+    only negative-candidate false positives. Gold false negatives remain
+    inconsistent instead of being silently swallowed.
     """
+    if candidate_meta is not None and len(candidate_meta) == 0:
+        return {"verification_text": "", "is_consistent": False}
+
     text = sample["text"]
 
-    # Build format kwargs with schema injection
     fmt_kwargs = {"text": text, "candidates": candidates}
     if schema and task_type == "re":
         fmt_kwargs["schema_description"] = format_relation_schema(schema)
@@ -215,95 +518,17 @@ def verify_candidates(
     prompt = VERIFICATION_PROMPTS[task_type].format(**fmt_kwargs)
     verification = client.generate(prompt)
 
-    # Parse per-candidate [SUPPORTED] tags with block-based matching
-    def _extract_tag(text, tag):
-        return [m.group(1).strip() for m in re.finditer(
-            rf'\[{tag}\]\s*(.*?)(?=\n\[|$)', text, re.IGNORECASE | re.DOTALL
-        )]
-
     if candidate_meta:
-        # Block-based: split by [ENTITY] or [HEAD], match to candidates
-        if task_type == "ner":
-            blocks = re.split(r'(?=\[ENTITY\])', verification)
-            blocks = [b.strip() for b in blocks if b.strip() and '[ENTITY]' in b]
-        else:
-            blocks = re.split(r'(?=\[HEAD\])', verification)
-            blocks = [b.strip() for b in blocks if b.strip() and '[HEAD]' in b]
-
-        correct = 0
-        total = len(candidate_meta)
-        matched_indices = set()
-
-        for meta in candidate_meta:
-            expected = meta.get("expected", "yes").lower()
-            cand = meta.get("candidate", {})
-            actual = None
-
-            if task_type == "ner":
-                ct = cand.get("text", "").strip().lower()
-                cl = cand.get("label", "").strip().lower()
-                for j, block in enumerate(blocks):
-                    if j in matched_indices:
-                        continue
-                    bt = re.search(r'\[ENTITY\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-                    bl = re.search(r'\[TYPE\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-                    if bt and bl and bt.group(1).strip().lower() == ct and bl.group(1).strip().lower() == cl:
-                        supp = _extract_tag(block, "SUPPORTED")
-                        actual = supp[0].strip().lower() if supp else None
-                        matched_indices.add(j)
-                        break
-            else:
-                h = cand.get("head", "").strip().lower()
-                r = cand.get("label", "").strip().lower()
-                t = cand.get("tail", "").strip().lower()
-                for j, block in enumerate(blocks):
-                    if j in matched_indices:
-                        continue
-                    bh = re.search(r'\[HEAD\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-                    br = re.search(r'\[RELATION\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-                    bt = re.search(r'\[TAIL\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-                    if bh and br and bt:
-                        # Parse typed span: '晋谷21号 ([TYPE] VAR)' -> ('晋谷21号', 'VAR')
-                        bh_text, bh_type = _parse_typed_span_for_verify(bh.group(1))
-                        bt_text, bt_type = _parse_typed_span_for_verify(bt.group(1))
-                        text_match = (bh_text.strip().lower() == h
-                                      and br.group(1).strip().lower() == r
-                                      and bt_text.strip().lower() == t)
-                        # P1-2: Multi-layer matching
-                        # Layer 1: exact match (text + type)
-                        cand_ht = cand.get("head_type", "").strip().lower()
-                        cand_tt = cand.get("tail_type", "").strip().lower()
-                        type_match = (
-                            (not bh_type or not cand_ht or bh_type.lower() == cand_ht)
-                            and (not bt_type or not cand_tt or bt_type.lower() == cand_tt)
-                        )
-                        if text_match and type_match:
-                            supp = _extract_tag(block, "SUPPORTED")
-                            actual = supp[0].strip().lower() if supp else None
-                            matched_indices.add(j)
-                            break
-                        # Layer 2: relaxed match (text only, skip type check)
-                        if text_match:
-                            supp = _extract_tag(block, "SUPPORTED")
-                            actual = supp[0].strip().lower() if supp else None
-                            matched_indices.add(j)
-                            break
-
-            if actual is not None and actual == expected:
-                correct += 1
-
-        is_consistent = total > 0 and correct == total
+        is_consistent = _compute_verification_consistency(verification, candidate_meta, task_type)
+        if not is_consistent:
+            fixed = _fix_verification_for_negatives(verification, candidate_meta, task_type)
+            fixed_consistent = _compute_verification_consistency(fixed, candidate_meta, task_type)
+            verification = fixed
+            is_consistent = fixed_consistent
     else:
-        # Fallback: sequential tag check
-        supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification, re.IGNORECASE)
+        supported_tags = re.findall(r'\[SUPPORTED\]\s*(Yes|No)', verification or "", re.IGNORECASE)
         has_unsupported = any(t.lower() == "no" for t in supported_tags)
-        is_consistent = not has_unsupported
-
-    # Post-process: correct LLM verification output for negative candidates
-    if candidate_meta and not is_consistent:
-        verification = _fix_verification_for_negatives(verification, candidate_meta, task_type)
-        # Recompute is_consistent after fix
-        is_consistent = True  # After fix, all should be consistent
+        is_consistent = bool(supported_tags) and not has_unsupported
 
     return {
         "verification_text": verification,
@@ -315,61 +540,74 @@ def generate_candidate_negatives_ner(
     sample: Dict,
     entity_types: set = None,
 ) -> Tuple[str, List[Dict]]:
-    """Generate candidate NER annotations including some wrong ones for verification.
+    """Generate candidate NER annotations including wrong candidates.
 
-    Returns:
-        (candidate_text, candidate_meta) where meta tracks expected label per candidate.
+    Gold candidates are expected=Yes. Negative candidates are expected=No.
     """
-    all_types = entity_types or set(DEFAULT_ENTITY_TYPES)
+    all_types = set(entity_types or DEFAULT_ENTITY_TYPES)
     entities = sample.get("entities", [])
     if not entities:
         return "", []
 
-    candidates = []
-    meta = []
+    candidates: List[Dict[str, Any]] = []
+    meta: List[Dict[str, Any]] = []
 
-    # Gold candidates: expected = supported
     for e in entities:
         candidates.append(e)
         meta.append({"expected": "yes", "is_negative": False, "candidate": e})
 
-    # Add 1-2 wrong candidates: expected = unsupported
+    # Add 1-2 wrong candidates.
     num_wrong = min(2, len(entities))
     for entity in random.sample(entities, num_wrong):
-        strategy = random.choice(["wrong_type", "wrong_boundary"])
+        strategies = ["wrong_type"]
+        if len(str(sample.get("text", "")).split()) > 4:
+            strategies.append("wrong_boundary")
+        strategy = random.choice(strategies)
 
         if strategy == "wrong_type":
-            wrong_types = list(all_types - {entity["label"]})
+            wrong_types = list(all_types - {entity.get("label")})
+            if not wrong_types:
+                continue
             wrong_type = random.choice(wrong_types)
             wrong_candidate = {
-                "text": entity["text"],
+                "text": entity.get("text", ""),
                 "label": wrong_type,
                 "is_negative": True,
                 "negative_type": "wrong_type",
             }
-            candidates.append(wrong_candidate)
-            meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_type", "candidate": wrong_candidate})
-        elif strategy == "wrong_boundary":
-            words = sample["text"].split()
-            if len(words) > 4:
-                start = random.randint(0, max(0, len(words) - 3))
-                span_len = random.randint(1, 3)
+        else:
+            words = str(sample.get("text", "")).split()
+            gold_texts = {_normalize_text(str(e.get("text", ""))) for e in entities}
+            wrong_candidate = None
+            for _ in range(8):
+                start = random.randint(0, max(0, len(words) - 2))
+                span_len = random.randint(1, min(3, len(words) - start))
                 fake_text = " ".join(words[start:start + span_len])
-                wrong_candidate = {
-                    "text": fake_text,
-                    "label": entity["label"],
-                    "is_negative": True,
-                    "negative_type": "wrong_boundary",
-                }
-                candidates.append(wrong_candidate)
-                meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_boundary", "candidate": wrong_candidate})
+                if fake_text and _normalize_text(fake_text) not in gold_texts:
+                    wrong_candidate = {
+                        "text": fake_text,
+                        "label": entity.get("label", ""),
+                        "is_negative": True,
+                        "negative_type": "wrong_boundary",
+                    }
+                    break
+            if wrong_candidate is None:
+                continue
+
+        candidates.append(wrong_candidate)
+        meta.append({
+            "expected": "no",
+            "is_negative": True,
+            "negative_type": wrong_candidate["negative_type"],
+            "candidate": wrong_candidate,
+        })
 
     indices = list(range(len(candidates)))
     random.shuffle(indices)
     candidates = [candidates[i] for i in indices]
     meta = [meta[i] for i in indices]
 
-    text = "\n".join(f"[E] {c['text']} [T] {c['label']}" for c in candidates)
+    text = "\n".join(_candidate_to_string(c, "ner") for c in candidates)
     return text, meta
 
 
@@ -378,64 +616,87 @@ def generate_candidate_negatives_re(
     entity_types: set = None,
     relation_types: set = None,
     relation_constraints: dict = None,
+    schema: dict = None,
 ) -> Tuple[str, List[Dict]]:
-    """Generate candidate RE triples including some wrong ones for verification.
+    """Generate candidate RE triples including wrong candidates.
 
-    Returns:
-        (candidate_text, candidate_meta) where meta tracks expected label per candidate.
+    Uses frequency-aware schema status: core/observed/rare are treated as
+    schema-valid priors; unseen/invalid labels are schema-invalid negatives.
     """
-    all_rel_types = relation_types or set(DEFAULT_RELATION_TYPES)
+    all_rel_types = set(relation_types or DEFAULT_RELATION_TYPES)
     relations = sample.get("relations", [])
     entities = sample.get("entities", [])
     if not relations or not entities:
         return "", []
 
-    candidates = []
-    meta = []
+    schema_obj = _schema_for_status(schema, entity_types, all_rel_types, relation_constraints)
+    candidates: List[Dict[str, Any]] = []
+    meta: List[Dict[str, Any]] = []
 
-    # Gold candidates: expected = supported
     for r in relations:
         candidates.append(r)
         meta.append({"expected": "yes", "is_negative": False, "candidate": r})
 
-    # Add 1-2 wrong candidates: expected = unsupported
     num_wrong = min(2, len(relations))
     for rel in random.sample(relations, num_wrong):
-        strategy = random.choice(["wrong_relation", "schema_violation"])
+        strategies = ["wrong_relation", "schema_violation"]
+        strategy = random.choice(strategies)
 
         if strategy == "wrong_relation":
-            wrong_rels = list(all_rel_types - {rel["label"]})
-            wrong_rel = random.choice(wrong_rels)
+            # Prefer a different relation label that is still schema-valid for the
+            # same entity pair. This creates schema-valid-but-unsupported negatives,
+            # which are more useful than simply invalid triples.
+            valid_wrong_rels = []
+            for r_label in all_rel_types - {rel.get("label")}:
+                status = get_schema_status(rel.get("head_type", ""), r_label, rel.get("tail_type", ""), schema_obj)
+                if _is_positive_schema_status(status):
+                    valid_wrong_rels.append((r_label, status))
+            pool = valid_wrong_rels or [(r_label, "unseen") for r_label in all_rel_types - {rel.get("label")}]
+            if not pool:
+                continue
+            wrong_rel, status = random.choice(pool)
+            neg_type = "schema_valid_unsupported" if _is_positive_schema_status(status) else "wrong_relation"
             wrong_candidate = {
-                "head": rel["head"], "head_type": rel["head_type"],
+                "head": rel.get("head", ""), "head_type": rel.get("head_type", ""),
                 "label": wrong_rel,
-                "tail": rel["tail"], "tail_type": rel["tail_type"],
-                "is_negative": True, "negative_type": "wrong_relation",
+                "tail": rel.get("tail", ""), "tail_type": rel.get("tail_type", ""),
+                "schema_status": status,
+                "is_negative": True, "negative_type": neg_type,
             }
-            candidates.append(wrong_candidate)
-            meta.append({"expected": "no", "is_negative": True, "negative_type": "wrong_relation", "candidate": wrong_candidate})
-        elif strategy == "schema_violation":
-            for r in random.sample(list(all_rel_types), 3):
-                if not is_schema_valid(rel["head_type"], r, rel["tail_type"], {"relation_constraints": relation_constraints}):
+        else:
+            # Schema-unseen negative: legal labels but an unobserved/impossible
+            # type-relation-type combination under the schema prior.
+            wrong_candidate = None
+            rel_pool = list(all_rel_types)
+            random.shuffle(rel_pool)
+            for r_label in rel_pool:
+                status = get_schema_status(rel.get("head_type", ""), r_label, rel.get("tail_type", ""), schema_obj)
+                if status in {"unseen", "invalid_entity", "invalid_relation"}:
                     wrong_candidate = {
-                        "head": rel["head"], "head_type": rel["head_type"],
-                        "label": r,
-                        "tail": rel["tail"], "tail_type": rel["tail_type"],
-                        "is_negative": True, "negative_type": "schema_violation",
+                        "head": rel.get("head", ""), "head_type": rel.get("head_type", ""),
+                        "label": r_label,
+                        "tail": rel.get("tail", ""), "tail_type": rel.get("tail_type", ""),
+                        "schema_status": status,
+                        "is_negative": True, "negative_type": "schema_unseen" if status == "unseen" else "schema_invalid_label",
                     }
-                    candidates.append(wrong_candidate)
-                    meta.append({"expected": "no", "is_negative": True, "negative_type": "schema_violation", "candidate": wrong_candidate})
                     break
+            if wrong_candidate is None:
+                continue
+
+        candidates.append(wrong_candidate)
+        meta.append({
+            "expected": "no",
+            "is_negative": True,
+            "negative_type": wrong_candidate["negative_type"],
+            "candidate": wrong_candidate,
+        })
 
     indices = list(range(len(candidates)))
     random.shuffle(indices)
     candidates = [candidates[i] for i in indices]
     meta = [meta[i] for i in indices]
 
-    text = "\n".join(
-        f"[H] {c['head']} [T] {c['head_type']} [R] {c['label']} [O] {c['tail']} [T] {c['tail_type']}"
-        for c in candidates
-    )
+    text = "\n".join(_candidate_to_string(c, "re") for c in candidates)
     return text, meta
 
 
@@ -592,6 +853,7 @@ def generate_schema_hard_negatives_re(
     entity_types: set = None,
     relation_types: set = None,
     relation_constraints: dict = None,
+    schema: dict = None,
 ) -> List[Dict]:
     """Generate schema-aware hard negatives for RE.
 
@@ -600,7 +862,8 @@ def generate_schema_hard_negatives_re(
     2. Head/tail swap: reverse the relation direction
     3. Cross-entity pair: mix head from one relation with tail from another
     """
-    all_rel_types = relation_types or set(DEFAULT_RELATION_TYPES)
+    all_rel_types = set(relation_types or DEFAULT_RELATION_TYPES)
+    schema_obj = _schema_for_status(schema, entity_types, all_rel_types, relation_constraints)
     relations = sample.get("relations", [])
     entities = sample.get("entities", [])
     if not relations or not entities:
@@ -616,38 +879,43 @@ def generate_schema_hard_negatives_re(
         if strategy == "wrong_relation":
             # Strategy 1: same entity pair, different valid relation
             valid_wrong_rels = [
-                r for r in all_rel_types - {rel["label"]}
-                if is_schema_valid(rel["head_type"], r, rel["tail_type"], {"relation_constraints": relation_constraints})
+                (r, get_schema_status(rel["head_type"], r, rel["tail_type"], schema_obj))
+                for r in all_rel_types - {rel["label"]}
             ]
+            valid_wrong_rels = [(r, s) for r, s in valid_wrong_rels if _is_positive_schema_status(s)]
             if not valid_wrong_rels:
                 continue
-            wrong_rel = random.choice(valid_wrong_rels)
+            wrong_rel, wrong_status = random.choice(valid_wrong_rels)
             wrong_candidate = {
                 "head": rel["head"], "head_type": rel["head_type"],
                 "label": wrong_rel,
                 "tail": rel["tail"], "tail_type": rel["tail_type"],
+                "schema_status": wrong_status,
             }
-            neg_type = "schema_valid_hard"
+            neg_type = "rare_schema_valid" if wrong_status == "rare" else "schema_valid_hard"
 
         elif strategy == "head_tail_swap":
             # Strategy 2: reverse direction — check if tail_type-rel-head_type is valid
-            if is_schema_valid(rel["tail_type"], rel["label"], rel["head_type"], {"relation_constraints": relation_constraints}):
+            swap_status = get_schema_status(rel["tail_type"], rel["label"], rel["head_type"], schema_obj)
+            if _is_positive_schema_status(swap_status):
                 wrong_candidate = {
                     "head": rel["tail"], "head_type": rel["tail_type"],
                     "label": rel["label"],
                     "tail": rel["head"], "tail_type": rel["head_type"],
+                    "schema_status": swap_status,
                 }
                 wrong_rel = rel["label"]
                 neg_type = "head_tail_swap"
             else:
                 # Swap + different relation
                 swap_valid = [
-                    r for r in all_rel_types
-                    if is_schema_valid(rel["tail_type"], r, rel["head_type"], {"relation_constraints": relation_constraints})
+                    (r, get_schema_status(rel["tail_type"], r, rel["head_type"], schema_obj))
+                    for r in all_rel_types
                 ]
+                swap_valid = [(r, s) for r, s in swap_valid if _is_positive_schema_status(s)]
                 if not swap_valid:
                     continue
-                wrong_rel = random.choice(swap_valid)
+                wrong_rel, swap_status = random.choice(swap_valid)
                 wrong_candidate = {
                     "head": rel["tail"], "head_type": rel["tail_type"],
                     "label": wrong_rel,
@@ -663,16 +931,18 @@ def generate_schema_hard_negatives_re(
             other = random.choice(other_rels)
             # Pick a valid relation for this cross pair
             cross_valid = [
-                r for r in all_rel_types
-                if is_schema_valid(rel["head_type"], r, other["tail_type"], {"relation_constraints": relation_constraints})
+                (r, get_schema_status(rel["head_type"], r, other["tail_type"], schema_obj))
+                for r in all_rel_types
             ]
+            cross_valid = [(r, s) for r, s in cross_valid if _is_positive_schema_status(s)]
             if not cross_valid:
                 continue
-            wrong_rel = random.choice(cross_valid)
+            wrong_rel, cross_status = random.choice(cross_valid)
             wrong_candidate = {
                 "head": rel["head"], "head_type": rel["head_type"],
                 "label": wrong_rel,
                 "tail": other["tail"], "tail_type": other["tail_type"],
+                "schema_status": cross_status,
             }
             neg_type = "cross_entity"
 
@@ -699,7 +969,7 @@ def generate_schema_hard_negatives_re(
                     f"text: {sample['text']}\n[CANDIDATE] [H] {wrong_candidate['head']} [T] {wrong_candidate['head_type']} "
                     f"[R] {wrong_candidate['label']} [O] {wrong_candidate['tail']} [T] {wrong_candidate['tail_type']}"
                 ),
-                "verify_target": f"[SUPPORTED] No [EVIDENCE] not supported [ERROR_TYPE] wrong_relation",
+                "verify_target": f"[SUPPORTED] No [EVIDENCE] not supported [ERROR_TYPE] {_negative_error_type(neg_type)}",
             }
             negatives.append(neg)
         except Exception as e:
@@ -753,183 +1023,56 @@ def _build_verify_examples(
 ) -> List[Dict]:
     """Parse batch verification output into per-candidate verify examples.
 
-    Uses block-based parsing: splits verification text by [ENTITY] or [HEAD] tags,
-    then matches each block to a candidate by entity text/type or head/rel/tail.
-    Falls back to sequential alignment if block matching fails.
-
-    Each example: verify_input = text + candidate, verify_target = [SUPPORTED] Yes/No + [EVIDENCE] + [ERROR_TYPE]
+    Safety policy:
+    - Negative candidates are forced to unsupported if the LLM marks them Yes.
+    - Gold candidates are forced to supported in training targets if the LLM marks
+      them No, preserving the human annotation signal. The raw
+      verification_consistent flag still records that the teacher was inconsistent.
     """
-    def _extract_tag(text, tag):
-        return [m.group(1).strip() for m in re.finditer(
-            rf'\[{tag}\]\s*(.*?)(?=\n\[|$)', text, re.IGNORECASE | re.DOTALL
-        )]
-
     if not candidate_meta:
         return []
 
-    text = sample["text"]
-    examples = []
+    text = sample.get("text", "")
+    blocks = _split_verification_blocks(verification_text, task_type)
+    examples: List[Dict[str, Any]] = []
+    matched_indices: Set[int] = set()
 
-    # Block-based parsing: split verification text by candidate blocks
-    if task_type == "ner":
-        blocks = re.split(r'(?=\[ENTITY\])', verification_text)
-        blocks = [b.strip() for b in blocks if b.strip() and '[ENTITY]' in b]
-    else:
-        blocks = re.split(r'(?=\[HEAD\])', verification_text)
-        blocks = [b.strip() for b in blocks if b.strip() and '[HEAD]' in b]
-
-    # Try block-based matching first
-    if len(blocks) >= len(candidate_meta):
-        matched_indices = set()
-        for meta in candidate_meta:
-            cand = meta.get("candidate", {})
-            matched_block = None
-
-            if task_type == "ner":
-                cand_text = cand.get("text", "").strip().lower()
-                cand_label = cand.get("label", "").strip().lower()
-                for j, block in enumerate(blocks):
-                    if j in matched_indices:
-                        continue
-                    block_text_match = re.search(r'\[ENTITY\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-                    block_type_match = re.search(r'\[TYPE\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-                    if block_text_match and block_type_match:
-                        bt = block_text_match.group(1).strip().lower()
-                        bl = block_type_match.group(1).strip().lower()
-                        if bt == cand_text and bl == cand_label:
-                            matched_block = block
-                            matched_indices.add(j)
-                            break
-            else:
-                head = cand.get("head", "").strip().lower()
-                rel = cand.get("label", "").strip().lower()
-                tail = cand.get("tail", "").strip().lower()
-                for j, block in enumerate(blocks):
-                    if j in matched_indices:
-                        continue
-                    block_head = re.search(r'\[HEAD\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-                    block_rel = re.search(r'\[RELATION\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-                    block_tail = re.search(r'\[TAIL\]\s*(.*?)(?=\n\[|$)', block, re.DOTALL)
-                    if block_head and block_rel and block_tail:
-                        # Parse typed span: '晋谷21号 ([TYPE] VAR)' -> ('晋谷21号', 'VAR')
-                        bh_text, bh_type = _parse_typed_span_for_verify(block_head.group(1))
-                        bt_text, bt_type = _parse_typed_span_for_verify(block_tail.group(1))
-                        text_match = (bh_text.strip().lower() == head
-                                      and block_rel.group(1).strip().lower() == rel
-                                      and bt_text.strip().lower() == tail)
-                        # P1-2: Multi-layer matching
-                        cand_ht = cand.get("head_type", "").strip().lower()
-                        cand_tt = cand.get("tail_type", "").strip().lower()
-                        type_match = (
-                            (not bh_type or not cand_ht or bh_type.lower() == cand_ht)
-                            and (not bt_type or not cand_tt or bt_type.lower() == cand_tt)
-                        )
-                        if text_match and type_match:
-                            matched_block = block
-                            matched_indices.add(j)
-                            break
-                        # Relaxed: text only
-                        if text_match:
-                            matched_block = block
-                            matched_indices.add(j)
-                            break
-
-            if matched_block:
-                supp = _extract_tag(matched_block, "SUPPORTED")
-                evi = _extract_tag(matched_block, "EVIDENCE")
-                err = _extract_tag(matched_block, "ERROR_TYPE")
-                is_supported = supp[0].strip().lower() == "yes" if supp else False
-                evidence = evi[0].strip() if evi else ""
-                error_type = err[0].strip() if err else ("none" if is_supported else "unknown")
-
-                # Post-processing: correct LLM output if it contradicts expected
-                expected = meta.get("expected", "yes").lower()
-                if is_supported and expected == "no":
-                    # LLM said Yes but this is a negative candidate — override
-                    is_supported = False
-                    neg_type = meta.get("negative_type", "")
-                    if neg_type == "wrong_type":
-                        error_type = "wrong_type"
-                    elif neg_type == "wrong_relation":
-                        error_type = "wrong_relation"
-                    elif neg_type == "schema_violation":
-                        error_type = "schema_violation"
-                    elif neg_type == "wrong_boundary":
-                        error_type = "wrong_boundary"
-                    else:
-                        error_type = "unsupported"
-                    evidence = evidence if evidence and evidence.lower() != "not found" else "not supported"
-                elif not is_supported and expected == "yes":
-                    # LLM said No but this is a gold candidate — keep No but mark inconsistency
-                    pass  # LLM may be correct that gold is wrong; trust the LLM judgment
-            else:
-                # No matching block found — use expected label as fallback
-                is_supported = meta.get("expected", "yes").lower() == "yes"
-                evidence = ""
-                error_type = "none" if is_supported else "unknown"
-
-            cand = meta.get("candidate", {})
-            if task_type == "ner":
-                cand_str = f"[E] {cand.get('text', '')} [T] {cand.get('label', '')}"
-            else:
-                cand_str = (
-                    f"[H] {cand.get('head', '')} [T] {cand.get('head_type', '')} "
-                    f"[R] {cand.get('label', '')} [O] {cand.get('tail', '')} [T] {cand.get('tail_type', '')}"
-                )
-
-            verify_input = f"text: {text}\n[CANDIDATE] {cand_str}"
-            verify_target = f"[SUPPORTED] {'Yes' if is_supported else 'No'} [EVIDENCE] {evidence} [ERROR_TYPE] {error_type}"
-
-            examples.append({
-                "verify_input": verify_input,
-                "verify_target": verify_target,
-                "is_supported": is_supported,
-                "is_negative": meta.get("is_negative", False),
-                "negative_type": meta.get("negative_type", ""),
-                "expected": meta.get("expected", "yes"),
-            })
-        return examples
-
-    # Fallback: sequential alignment (original behavior)
-    supported_tags = _extract_tag(verification_text, "SUPPORTED")
-    evidence_spans = _extract_tag(verification_text, "EVIDENCE")
-    error_types = _extract_tag(verification_text, "ERROR_TYPE")
-
-    total = min(len(supported_tags), len(candidate_meta))
-    for i in range(total):
-        meta = candidate_meta[i]
-        is_supported = supported_tags[i].strip().lower() == "yes"
-        evidence = evidence_spans[i].strip() if i < len(evidence_spans) else ""
-        error_type = error_types[i].strip() if i < len(error_types) else ("none" if is_supported else "unknown")
-
-        # Post-processing: correct LLM output if it contradicts expected
-        expected = meta.get("expected", "yes").lower()
-        if is_supported and expected == "no":
-            is_supported = False
-            neg_type = meta.get("negative_type", "")
-            if neg_type == "wrong_type":
-                error_type = "wrong_type"
-            elif neg_type == "wrong_relation":
-                error_type = "wrong_relation"
-            elif neg_type == "schema_violation":
-                error_type = "schema_violation"
-            elif neg_type == "wrong_boundary":
-                error_type = "wrong_boundary"
-            else:
-                error_type = "unsupported"
-            evidence = evidence if evidence and evidence.lower() != "not found" else "not supported"
-
+    for meta in candidate_meta:
         cand = meta.get("candidate", {})
-        if task_type == "ner":
-            cand_str = f"[E] {cand.get('text', '')} [T] {cand.get('label', '')}"
-        else:
-            cand_str = (
-                f"[H] {cand.get('head', '')} [T] {cand.get('head_type', '')} "
-                f"[R] {cand.get('label', '')} [O] {cand.get('tail', '')} [T] {cand.get('tail_type', '')}"
-            )
+        expected = meta.get("expected", "yes").strip().lower()
+        idx, block = _find_matching_block(blocks, cand, task_type, matched_indices)
 
-        verify_input = f"text: {text}\n[CANDIDATE] {cand_str}"
-        verify_target = f"[SUPPORTED] {'Yes' if is_supported else 'No'} [EVIDENCE] {evidence} [ERROR_TYPE] {error_type}"
+        if block is not None and idx is not None:
+            matched_indices.add(idx)
+            supp = _extract_first_tag(block, "SUPPORTED")
+            evidence = _extract_first_tag(block, "EVIDENCE")
+            error_type = _extract_first_tag(block, "ERROR_TYPE")
+            is_supported = supp.strip().lower() == "yes" if supp else (expected == "yes")
+        else:
+            evidence = ""
+            error_type = "missing_verification_block"
+            is_supported = (expected == "yes")
+
+        # Gold priority: never train verifier to reject gold annotations.
+        if expected == "yes" and not is_supported:
+            is_supported = True
+            evidence = evidence or "gold annotation"
+            error_type = "none"
+
+        # Negative priority: never train verifier to accept generated negatives.
+        if expected == "no" and is_supported:
+            is_supported = False
+            evidence = evidence if evidence and evidence.lower() not in {"not found", "none", "n/a"} else "not supported"
+            error_type = _negative_error_type(meta.get("negative_type", cand.get("negative_type", "")))
+
+        if not error_type:
+            error_type = "none" if is_supported else _negative_error_type(meta.get("negative_type", ""))
+
+        verify_input = f"text: {text}\n[CANDIDATE] {_candidate_to_string(cand, task_type)}"
+        verify_target = (
+            f"[SUPPORTED] {'Yes' if is_supported else 'No'} "
+            f"[EVIDENCE] {evidence} [ERROR_TYPE] {error_type}"
+        )
 
         examples.append({
             "verify_input": verify_input,
@@ -938,6 +1081,8 @@ def _build_verify_examples(
             "is_negative": meta.get("is_negative", False),
             "negative_type": meta.get("negative_type", ""),
             "expected": meta.get("expected", "yes"),
+            "candidate": cand,
+            "matched_verification_block": block is not None,
         })
 
     return examples
@@ -951,39 +1096,27 @@ def augment_one_task_with_multi_teachers(
 ) -> Dict:
     """Multi-teacher augmentation for a single sample and task.
 
-    Each teacher independently generates evidence and verification.
-    Module C purifies multiple teacher outputs into consolidated supervision.
-
-    Args:
-        sample: raw sample dict
-        task_type: "ner" or "re"
-        teachers: list of TeacherClient or DeepSeekClient instances
-        schema: schema dict with entity_types, relation_types, relation_constraints
-
-    Returns:
-        augmented sample dict with teacher_outputs, purified_evidence, etc.
+    Each teacher independently generates evidence and verification. Module C
+    then purifies teacher outputs into consolidated supervision.
     """
+    if not teachers or len(teachers) < 2:
+        raise ValueError("augment_one_task_with_multi_teachers requires at least 2 teachers")
+
     entity_types = schema["entity_types"] if schema else set(DEFAULT_ENTITY_TYPES)
     relation_types = schema["relation_types"] if schema else set(DEFAULT_RELATION_TYPES)
     relation_constraints = schema["relation_constraints"] if schema else DEFAULT_RELATION_CONSTRAINTS
 
-    # Generate candidate negatives once (shared across teachers)
     if task_type == "ner":
         candidates, candidate_meta = generate_candidate_negatives_ner(sample, entity_types)
     else:
         candidates, candidate_meta = generate_candidate_negatives_re(
-            sample, entity_types, relation_types, relation_constraints,
+            sample, entity_types, relation_types, relation_constraints, schema=schema,
         )
 
-    # Each teacher generates evidence + verification independently
     teacher_outputs = []
-    for teacher in teachers:
-        teacher_name = getattr(teacher, 'cfg', None)
-        if teacher_name:
-            teacher_name = teacher_name.name
-        else:
-            teacher_name = f"teacher_{len(teacher_outputs)}"
+    teacher_names = _build_teacher_names(teachers)
 
+    for teacher, teacher_name in zip(teachers, teacher_names):
         try:
             evidence = generate_schema_evidence(teacher, sample, task_type, schema=schema)
         except Exception as e:
@@ -991,12 +1124,13 @@ def augment_one_task_with_multi_teachers(
             evidence = ""
 
         try:
-            verification = verify_candidates(teacher, sample, task_type, candidates, candidate_meta, schema=schema)
+            verification = verify_candidates(
+                teacher, sample, task_type, candidates, candidate_meta, schema=schema
+            )
         except Exception as e:
             logger.warning(f"[{teacher_name}] Verification failed: {e}")
             verification = {"verification_text": "", "is_consistent": False}
 
-        # Parse teacher's output into structured entities/relations
         if task_type == "ner":
             parsed_entities = parse_evidence_entities(evidence) if evidence else []
             parsed_relations = []
@@ -1004,13 +1138,15 @@ def augment_one_task_with_multi_teachers(
             parsed_entities = []
             parsed_relations = parse_evidence_relations(evidence) if evidence else []
 
-        # Build verify examples with correct candidate-meta alignment
-        # (candidates were shuffled together with meta, so _build_verify_examples preserves alignment)
         teacher_verify_examples = _build_verify_examples(
-            sample, task_type, candidates, candidate_meta, verification.get("verification_text", ""),
+            sample,
+            task_type,
+            candidates,
+            candidate_meta,
+            verification.get("verification_text", ""),
         )
 
-        teacher_info = getattr(teacher, 'cfg', None)
+        teacher_info = getattr(teacher, "cfg", None)
         teacher_outputs.append({
             "teacher": teacher_name,
             "model": teacher_info.model if teacher_info else "unknown",
@@ -1022,7 +1158,6 @@ def augment_one_task_with_multi_teachers(
             "verify_examples": teacher_verify_examples,
         })
 
-    # Module C: Purify teacher outputs into consolidated supervision
     purified = purify_teacher_outputs(
         teacher_outputs=teacher_outputs,
         gold_entities=sample.get("entities", []),
@@ -1032,53 +1167,47 @@ def augment_one_task_with_multi_teachers(
         relation_constraints=relation_constraints,
     )
 
-    # Module D extension: Multi-teacher Candidate Discovery
-    # Each teacher independently discovers candidates from text + schema (no gold labels).
-    # Discovered false positives that appear in multiple teachers are stronger negatives.
-    if teachers:
-        all_discovered = []
-        for ti, teacher in enumerate(teachers):
-            t_name = teacher_names[ti] if ti < len(teacher_names) else f"teacher_{ti}"
-            try:
-                _, discovered = generate_discovered_candidates(teacher, sample, task_type, schema=schema)
-                all_discovered.append(discovered)
-            except Exception as e:
-                logger.warning(f"[{t_name}] Discovery failed: {e}")
+    # Module D extension: candidate discovery without gold labels.
+    all_discovered: List[List[Dict[str, Any]]] = []
+    for ti, teacher in enumerate(teachers):
+        t_name = teacher_names[ti] if ti < len(teacher_names) else f"teacher_{ti}"
+        try:
+            _, discovered = generate_discovered_candidates(teacher, sample, task_type, schema=schema)
+            all_discovered.append(discovered)
+        except Exception as e:
+            logger.warning(f"[{t_name}] Discovery failed: {e}")
 
-        # Aggregate: find false positives across teachers
-        gold_items = sample.get("entities", []) if task_type == "ner" else sample.get("relations", [])
-        if all_discovered:
-            # Use the union of all teachers' false positives
-            seen_keys = set()
-            for discovered in all_discovered:
-                fp_negatives = find_false_positive_negatives(discovered, gold_items, task_type)
-                for fp in fp_negatives:
-                    if task_type == "ner":
-                        key = (_normalize_text(fp.get("text", "")), fp.get("label", ""))
-                    else:
-                        key = (_normalize_text(fp.get("head", "")), fp.get("label", ""), _normalize_text(fp.get("tail", "")))
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        purified["contrastive_candidates"].append({
-                            "positive": None,
-                            "negative": fp,
-                            "source": "discovery_false_positive",
-                        })
+    gold_items = sample.get("entities", []) if task_type == "ner" else sample.get("relations", [])
+    seen_keys: Set[Tuple[str, ...]] = set()
+    for discovered in all_discovered:
+        fp_negatives = find_false_positive_negatives(discovered, gold_items, task_type)
+        for fp in fp_negatives:
+            key = _candidate_key(fp, task_type, include_types=False)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            purified.setdefault("contrastive_candidates", []).append({
+                "positive": _pick_positive_for_negative(gold_items, fp, task_type),
+                "negative": fp,
+                "source": "discovery_false_positive",
+            })
 
-    # Build result
     result = dict(sample)
     result["task_type"] = task_type
     result["teacher_outputs"] = teacher_outputs
-    result["purified_evidence"] = purified["purified_evidence"]
-    result["purified_entities"] = purified["purified_entities"]
-    result["purified_relations"] = purified["purified_relations"]
-    result["verify_examples"] = purified["verify_examples"]
-    result["contrastive_candidates"] = purified["contrastive_candidates"]
-    result["purification_report"] = purified["report"]
-    result["forward_reasoning"] = purified["purified_evidence"]
-    # Majority vote for consistency (not all-or-nothing)
+    result["purified_evidence"] = purified.get("purified_evidence", "")
+    result["purified_entities"] = purified.get("purified_entities", [])
+    result["purified_relations"] = purified.get("purified_relations", [])
+    result["verify_examples"] = purified.get("verify_examples", [])
+    result["contrastive_candidates"] = purified.get("contrastive_candidates", [])
+    result["purification_report"] = purified.get("report", {})
+    result["forward_reasoning"] = result["purified_evidence"]
+
+    # Majority vote for consistency. With 2 teachers, require both? No:
+    # >= ceil(n/2) accepts 1/2; use strict majority for even n to avoid noisy ties.
     num_consistent = sum(t.get("verification_consistent", False) for t in teacher_outputs)
-    result["is_consistent"] = num_consistent >= max(1, len(teacher_outputs) // 2)
+    required = (len(teacher_outputs) // 2) + 1
+    result["is_consistent"] = num_consistent >= required
     result["teacher_consistency_ratio"] = num_consistent / max(len(teacher_outputs), 1)
     result["is_hard_negative"] = False
 
@@ -1092,67 +1221,91 @@ def augment_sample_for_task(
     multi_teacher_clients: Optional[list] = None,
     schema: dict = None,
 ) -> Tuple[Dict, List[Dict]]:
-    """SPRD augmentation for a single sample and a single task.
-
-    If multi_teacher_clients provided, uses multi-teacher pipeline.
-    Otherwise falls back to single-teacher mode.
-    """
+    """SPRD augmentation for a single sample and a single task."""
     entity_types = schema["entity_types"] if schema else set(DEFAULT_ENTITY_TYPES)
     relation_types = schema["relation_types"] if schema else set(DEFAULT_RELATION_TYPES)
     relation_constraints = schema["relation_constraints"] if schema else DEFAULT_RELATION_CONSTRAINTS
 
-    # Multi-teacher mode
     if multi_teacher_clients and len(multi_teacher_clients) > 1:
         result = augment_one_task_with_multi_teachers(sample, task_type, multi_teacher_clients, schema)
-        # Generate hard negatives using first teacher
         if task_type == "ner":
             hard_negatives = generate_schema_hard_negatives_ner(sample, client, entity_types)
         else:
-            hard_negatives = generate_schema_hard_negatives_re(sample, client, entity_types, relation_types, relation_constraints)
+            hard_negatives = generate_schema_hard_negatives_re(
+                sample, client, entity_types, relation_types, relation_constraints, schema=schema
+            )
         return result, hard_negatives
 
-    # Single-teacher mode
     schema_evidence = generate_schema_evidence(client, sample, task_type, schema=schema)
 
     if task_type == "ner":
         candidates, candidate_meta = generate_candidate_negatives_ner(sample, entity_types)
     else:
-        candidates, candidate_meta = generate_candidate_negatives_re(sample, entity_types, relation_types, relation_constraints)
+        candidates, candidate_meta = generate_candidate_negatives_re(
+            sample, entity_types, relation_types, relation_constraints, schema=schema
+        )
 
     verification = verify_candidates(client, sample, task_type, candidates, candidate_meta, schema=schema)
-    verify_examples = _build_verify_examples(sample, task_type, candidates, candidate_meta, verification["verification_text"])
+    verify_examples = _build_verify_examples(
+        sample, task_type, candidates, candidate_meta, verification["verification_text"]
+    )
 
     if task_type == "ner":
         hard_negatives = generate_schema_hard_negatives_ner(sample, client, entity_types)
+        purified_entities = parse_evidence_entities(schema_evidence) if schema_evidence else []
+        purified_relations = []
     else:
-        hard_negatives = generate_schema_hard_negatives_re(sample, client, entity_types, relation_types, relation_constraints)
+        hard_negatives = generate_schema_hard_negatives_re(
+            sample, client, entity_types, relation_types, relation_constraints, schema=schema
+        )
+        purified_entities = []
+        purified_relations = parse_evidence_relations(schema_evidence) if schema_evidence else []
+
+    contrastive_candidates = []
+    try:
+        _, discovered = generate_discovered_candidates(client, sample, task_type, schema=schema)
+        gold_items = sample.get("entities", []) if task_type == "ner" else sample.get("relations", [])
+        fp_negatives = find_false_positive_negatives(discovered, gold_items, task_type)
+        seen_keys: Set[Tuple[str, ...]] = set()
+        for fp in fp_negatives:
+            key = _candidate_key(fp, task_type, include_types=False)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            contrastive_candidates.append({
+                "positive": _pick_positive_for_negative(gold_items, fp, task_type),
+                "negative": fp,
+                "source": "discovery_false_positive",
+            })
+    except Exception as e:
+        logger.warning(f"Candidate discovery failed in single-teacher mode: {e}")
 
     result = dict(sample)
     result["task_type"] = task_type
     result["forward_reasoning"] = schema_evidence
+    result["purified_evidence"] = schema_evidence
+    result["purified_entities"] = purified_entities
+    result["purified_relations"] = purified_relations
     result["verify_examples"] = verify_examples
     result["verification_consistent"] = verification["is_consistent"]
     result["is_consistent"] = verification["is_consistent"]
     result["is_hard_negative"] = False
     result["teacher_outputs"] = [{
         "teacher": "single",
+        "model": getattr(client, "model", "unknown"),
         "evidence": schema_evidence,
         "verification": verification["verification_text"],
+        "verification_consistent": verification["is_consistent"],
+        "parsed_entities": purified_entities,
+        "parsed_relations": purified_relations,
+        "verify_examples": verify_examples,
     }]
-    result["purified_evidence"] = schema_evidence
-
-    # Candidate Discovery: generate candidates without gold, find false positives
-    contrastive_candidates = []
-    _, discovered = generate_discovered_candidates(client, sample, task_type, schema=schema)
-    gold_items = sample.get("entities", []) if task_type == "ner" else sample.get("relations", [])
-    fp_negatives = find_false_positive_negatives(discovered, gold_items, task_type)
-    for fp in fp_negatives:
-        contrastive_candidates.append({
-            "positive": None,
-            "negative": fp,
-            "source": "discovery_false_positive",
-        })
     result["contrastive_candidates"] = contrastive_candidates
+    result["purification_report"] = {
+        "mode": "single_teacher",
+        "num_teachers": 1,
+        "verification_consistent": verification["is_consistent"],
+    }
 
     return result, hard_negatives
 
@@ -1203,85 +1356,103 @@ def augment_dataset_sprd(
 ):
     """SPRD augmentation pipeline for the full dataset.
 
-    Args:
-        dataset_path: path to raw dataset
-        output_path: path to save augmented data
-        teachers: list of TeacherClient instances (multi-teacher mode)
-        client: DeepSeekClient instance (single-teacher mode, used as fallback)
-        resume: whether to resume from checkpoint
-        batch_size: save checkpoint every N samples
-        schema: schema dict
+    Resume is task-aware: if a text/task pair has already been produced, it is
+    skipped instead of regenerating and appending duplicates.
     """
     data = load_jsonl(dataset_path)
-    start_idx = 0
-    results = []
+    results: List[Dict[str, Any]] = []
 
     if resume and os.path.exists(output_path):
         results = load_jsonl(output_path)
-        processed_keys = {
-            (s["text"], s.get("task_type"))
-            for s in results
-            if not s.get("is_hard_negative")
-        }
-        for idx, sample in enumerate(data):
-            needed_tasks = []
-            if sample.get("entities"):
-                needed_tasks.append("ner")
-            if sample.get("relations"):
-                needed_tasks.append("re")
-            if not needed_tasks:
-                needed_tasks = ["ner"]
-            if not all((sample["text"], t) in processed_keys for t in needed_tasks):
-                start_idx = idx
-                break
-        else:
-            start_idx = len(data)
-        logger.info(f"Resuming from index {start_idx} ({len(processed_keys)} text+task pairs already processed)")
+        logger.info(f"Loaded {len(results)} existing augmented records from {output_path}")
 
-    # Determine mode
+    existing_task_keys: Set[Tuple[str, str]] = {
+        (s.get("text", ""), s.get("task_type", ""))
+        for s in results
+        if not s.get("is_hard_negative")
+    }
+
     multi_teacher_clients = teachers if teachers and len(teachers) > 1 else None
     primary_client = client or (teachers[0] if teachers else None)
     if primary_client is None:
         raise ValueError("No teacher client provided")
 
     n_teachers = len(teachers) if teachers else 1
-    logger.info(f"Augmentation mode: {'multi-teacher' if multi_teacher_clients else 'single-teacher'} ({n_teachers} teachers)")
+    logger.info(
+        f"Augmentation mode: {'multi-teacher' if multi_teacher_clients else 'single-teacher'} "
+        f"({n_teachers} teachers)"
+    )
 
-    for i in range(start_idx, len(data)):
-        sample = data[i]
-        try:
-            task_results = augment_sample_sprd(
-                primary_client, sample, multi_teacher_clients, schema=schema,
-            )
-            for augmented, hard_negatives in task_results:
-                results.append(augmented)
-                results.extend(hard_negatives)
+    processed_count = 0
+    skipped_count = 0
 
-            if (i + 1) % batch_size == 0:
-                save_augmented(results, output_path)
-                logger.info(f"Processed {i + 1}/{len(data)}, saved checkpoint ({len(results)} total)")
+    for i, sample in enumerate(data):
+        needed_tasks = []
+        if sample.get("entities"):
+            needed_tasks.append("ner")
+        if sample.get("relations"):
+            needed_tasks.append("re")
+        if not needed_tasks:
+            needed_tasks = ["ner"]
 
-            if (i + 1) % 100 == 0:
-                for t in (teachers or [primary_client]):
-                    stats = t.get_stats() if hasattr(t, 'get_stats') else {}
-                    logger.info(f"  {stats}")
+        pending_tasks = [
+            t for t in needed_tasks
+            if (sample.get("text", ""), t) not in existing_task_keys
+        ]
 
-        except Exception as e:
-            logger.error(f"Error processing sample {i}: {e}")
-            for task_type in (["ner"] if not sample.get("relations") else ["ner", "re"]):
-                if task_type == "ner" and not sample.get("entities"):
-                    continue
+        if not pending_tasks:
+            skipped_count += 1
+            continue
+
+        for task_type in pending_tasks:
+            try:
+                augmented, hard_negatives = augment_sample_for_task(
+                    primary_client,
+                    sample,
+                    task_type,
+                    multi_teacher_clients,
+                    schema=schema,
+                )
+                key = (augmented.get("text", ""), augmented.get("task_type", ""))
+                if key not in existing_task_keys:
+                    results.append(augmented)
+                    existing_task_keys.add(key)
+                    results.extend(hard_negatives)
+                    processed_count += 1
+            except Exception as e:
+                logger.error(f"Error processing sample {i} task={task_type}: {e}")
                 result = dict(sample)
                 result["task_type"] = task_type
                 result["forward_reasoning"] = ""
+                result["purified_evidence"] = ""
+                result["purified_entities"] = []
+                result["purified_relations"] = []
                 result["verify_examples"] = []
+                result["contrastive_candidates"] = []
                 result["verification_consistent"] = False
                 result["is_consistent"] = False
                 result["is_hard_negative"] = False
+                result["purification_report"] = {"error": str(e)}
                 results.append(result)
+                existing_task_keys.add((result.get("text", ""), task_type))
+
+        if processed_count and processed_count % batch_size == 0:
+            save_augmented(results, output_path)
+            logger.info(
+                f"Processed {processed_count} task records, skipped {skipped_count} raw samples, "
+                f"saved checkpoint ({len(results)} total records)"
+            )
+
+        if (i + 1) % 100 == 0:
+            for t in (teachers or [primary_client]):
+                stats = t.get_stats() if hasattr(t, "get_stats") else {}
+                logger.info(f"  {stats}")
 
     save_augmented(results, output_path)
-    logger.info(f"Done. Total: {len(results)}")
+    logger.info(
+        f"Done. Raw samples={len(data)}, processed_task_records={processed_count}, "
+        f"skipped_raw_samples={skipped_count}, total_records={len(results)}"
+    )
     return results
 
 
@@ -1300,34 +1471,42 @@ def main():
     parser.add_argument("--model", type=str, default="deepseek-v3.2")
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--batch_size", type=int, default=10)
-    parser.add_argument("--resume", type=bool, default=True)
+    parser.add_argument("--resume", type=_str2bool, nargs="?", const=True, default=True)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--config", type=str, default=None,
                         help="Schema config YAML path")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+    random.seed(args.seed)
 
-    # Load schema
     data = load_jsonl(args.dataset_path)
     schema = load_schema_from_config(args.config, data=data)
     logger.info(f"Schema: {len(schema['entity_types'])} entity types, "
                 f"{len(schema['relation_types'])} relation types, "
                 f"{len(schema['relation_constraints'])} relation constraints")
 
-    # Initialize teachers based on mode
     teachers = None
     client = None
 
     if args.mode in ("multi_teacher", "multi_sample") and args.teachers_config:
-        # Multi-teacher mode: load from config
         teachers = load_teacher_pool(args.teachers_config, mode=args.mode)
-        client = teachers[0]  # primary client for hard negatives
+        if args.mode == "multi_teacher" and len(teachers) < 2:
+            raise ValueError(
+                f"multi_teacher mode requires at least 2 available teachers, got {len(teachers)}"
+            )
+        if args.mode == "multi_sample" and len(teachers) < 2:
+            raise ValueError(
+                f"multi_sample mode should produce at least 2 teacher samples, got {len(teachers)}"
+            )
+        client = teachers[0]
         logger.info(f"Loaded {len(teachers)} teachers from {args.teachers_config}")
     else:
-        # Single-teacher mode
+        if args.mode in ("multi_teacher", "multi_sample"):
+            raise ValueError(f"{args.mode} mode requires --teachers_config")
         api_key = args.api_key or os.environ.get("DEEPSEEK_API_KEY")
         if not api_key:
-            raise ValueError("DEEPSEEK_API_KEY not set (or use --teachers_config for multi-teacher)")
+            raise ValueError("DEEPSEEK_API_KEY not set")
         client = DeepSeekClient(api_key=api_key, base_url=args.base_url, model=args.model)
         teachers = [client]
         logger.info(f"Single-teacher mode: {args.model}")
@@ -1343,5 +1522,3 @@ def main():
     )
 
 
-if __name__ == "__main__":
-    main()
