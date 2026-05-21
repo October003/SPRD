@@ -14,7 +14,6 @@ import logging
 import argparse
 from typing import List, Dict, Any, Set, Tuple, Optional
 
-from deepseek_api import DeepSeekClient
 from teacher_clients import TeacherClient, TeacherConfig, load_teacher_pool
 from data_loader import (
     load_jsonl, linearize_sample, linearize_entities,
@@ -77,6 +76,122 @@ def _parse_typed_span_for_verify(value: str) -> Tuple[str, str]:
 def _normalize_label(value: Any) -> str:
     """Normalize schema labels / relation names for stable matching."""
     return str(value or "").strip().lower()
+
+
+# Terms that are valid BM after widening BM to include genetic/statistical
+# analysis methods. If discovery finds these as BM but they are absent from gold,
+# treat them as valid-but-unlabeled rather than false-positive negatives.
+BM_ANALYSIS_METHOD_TERMS = {
+    "gwas",
+    "genome-wide association study",
+    "genome wide association study",
+    "genome-wide association studies",
+    "genome wide association studies",
+    "genome-wide association analysis",
+    "genome wide association analysis",
+    "association study",
+    "association studies",
+    "association analysis",
+    "association mapping",
+    "qtl mapping",
+    "linkage mapping",
+    "ld",
+    "linkage disequilibrium",
+    "genetic structure",
+    "population structure",
+    "structure analysis",
+    "population structure analysis",
+    "clustering",
+    "cluster analysis",
+    "phylogeny",
+    "phylogenetic analysis",
+    "pca",
+    "principal component analysis",
+    "kinship",
+    "kinship analysis",
+    "haplotype analysis",
+    "genome scan",
+    "selective sweep",
+    "marker-assisted selection",
+}
+
+
+def _normalize_method_text(text: Any) -> str:
+    text = _normalize_text(str(text or ""))
+    text = text.replace("–", "-").replace("—", "-")
+    text = re.sub(r"[()\\[\\]{},.;:]", " ", text)
+    text = re.sub(r"\\s+", " ", text).strip()
+    return text
+
+
+def _is_bm_analysis_method_candidate(candidate: Dict[str, Any]) -> bool:
+    """Return True for valid BM analysis-method spans.
+
+    This prevents discovery from turning unlabeled but schema-valid analysis
+    methods such as LD/clustering/phylogeny into hard negatives.
+    """
+    if str(candidate.get("label", "")).strip().upper() != "BM":
+        return False
+
+    text = _normalize_method_text(candidate.get("text", ""))
+    if not text:
+        return False
+
+    if text in BM_ANALYSIS_METHOD_TERMS:
+        return True
+
+    # Substring rules catch spans such as "genome-wide association study (GWAS)"
+    # or "phylogenetic analysis of accessions" without overgeneralizing all BM.
+    indicators = [
+        "genome-wide association",
+        "genome wide association",
+        "linkage disequilibrium",
+        "genetic structure",
+        "population structure",
+        "association mapping",
+        "qtl mapping",
+        "linkage mapping",
+        "cluster analysis",
+        "phylogenetic",
+        "principal component",
+        "kinship",
+        "haplotype",
+        "genome scan",
+        "selective sweep",
+        "marker-assisted selection",
+    ]
+    return any(ind in text for ind in indicators)
+
+
+def _is_negative_evidence_text(evidence: str) -> bool:
+    value = _normalize_text(str(evidence or ""))
+    return value in {
+        "",
+        "not supported",
+        "not found",
+        "none",
+        "n/a",
+        "na",
+        "null",
+        "unsupported",
+        "no evidence",
+    }
+
+
+def _positive_evidence_fallback(text: str, candidate: Dict[str, Any], task_type: str) -> str:
+    """Build a non-contradictory evidence string for gold candidates."""
+    if task_type == "ner":
+        span = str(candidate.get("text", "")).strip()
+        return span if span and span in text else "gold annotation"
+
+    head = str(candidate.get("head", "")).strip()
+    tail = str(candidate.get("tail", "")).strip()
+    if head and tail:
+        # Prefer a sentence/span containing both arguments.
+        for sent in re.split(r"(?<=[。！？.!?；;])\\s*", text):
+            if head in sent and tail in sent:
+                return sent.strip()
+    return "gold annotation"
 
 
 def _ner_key(candidate: Dict[str, Any]) -> Tuple[str, str]:
@@ -406,7 +521,7 @@ def _str2bool(value: Any) -> bool:
 # ============================================================
 
 def generate_schema_evidence(
-    client: DeepSeekClient,
+    client: TeacherClient,
     sample: Dict,
     task_type: str,
     schema: dict = None,
@@ -491,7 +606,7 @@ def _fix_verification_for_negatives(verification: str, candidate_meta: List[Dict
 
 
 def verify_candidates(
-    client: DeepSeekClient,
+    client: TeacherClient,
     sample: Dict,
     task_type: str,
     candidates: str,
@@ -701,7 +816,7 @@ def generate_candidate_negatives_re(
 
 
 def generate_discovered_candidates(
-    client: DeepSeekClient,
+    client: TeacherClient,
     sample: Dict,
     task_type: str,
     schema: dict = None,
@@ -766,6 +881,16 @@ def find_false_positive_negatives(
             key = (_normalize_text(d["text"]), d.get("label", ""))
             text_key = _normalize_text(d["text"])
             if key not in gold_keys:
+                # BM has been widened to include genetic/statistical analysis
+                # methods. Such discovered spans may be valid but unlabeled in
+                # gold; do NOT train them as discovery_false_positive negatives.
+                if _is_bm_analysis_method_candidate(d):
+                    logger.info(
+                        "Skip valid-but-unlabeled BM analysis method from false positives: %s",
+                        d.get("text", ""),
+                    )
+                    continue
+
                 negatives.append({
                     "text": d["text"],
                     "label": d.get("label", ""),
@@ -797,7 +922,7 @@ def find_false_positive_negatives(
 
 def generate_schema_hard_negatives_ner(
     sample: Dict,
-    client: DeepSeekClient,
+    client: TeacherClient,
     entity_types: set = None,
 ) -> List[Dict]:
     """Generate schema-aware hard negatives for NER.
@@ -849,7 +974,7 @@ def generate_schema_hard_negatives_ner(
 
 def generate_schema_hard_negatives_re(
     sample: Dict,
-    client: DeepSeekClient,
+    client: TeacherClient,
     entity_types: set = None,
     relation_types: set = None,
     relation_constraints: dict = None,
@@ -983,7 +1108,7 @@ def generate_schema_hard_negatives_re(
 # ============================================================
 
 def generate_multi_teacher_candidates(
-    clients: List[DeepSeekClient],
+    clients: List[TeacherClient],
     sample: Dict,
     task_type: str,
     num_candidates: int = 3,
@@ -1054,15 +1179,19 @@ def _build_verify_examples(
             is_supported = (expected == "yes")
 
         # Gold priority: never train verifier to reject gold annotations.
-        if expected == "yes" and not is_supported:
+        # Also sanitize contradictory verifier blocks such as:
+        #   [SUPPORTED] Yes [EVIDENCE] not supported [ERROR_TYPE] wrong_type
+        if expected == "yes":
             is_supported = True
-            evidence = evidence or "gold annotation"
+            if _is_negative_evidence_text(evidence):
+                evidence = _positive_evidence_fallback(text, cand, task_type)
             error_type = "none"
 
         # Negative priority: never train verifier to accept generated negatives.
-        if expected == "no" and is_supported:
+        if expected == "no":
             is_supported = False
-            evidence = evidence if evidence and evidence.lower() not in {"not found", "none", "n/a"} else "not supported"
+            if _is_negative_evidence_text(evidence) or evidence.strip().lower() not in {"not supported", "not found"}:
+                evidence = "not supported"
             error_type = _negative_error_type(meta.get("negative_type", cand.get("negative_type", "")))
 
         if not error_type:
@@ -1350,7 +1479,7 @@ def augment_dataset_sprd(
     dataset_path: str,
     output_path: str,
     teachers: list = None,
-    client: DeepSeekClient = None,
+    client: TeacherClient = None,
     resume: bool = True,
     batch_size: int = 10,
     schema: dict = None,
@@ -1467,9 +1596,9 @@ def main():
                         choices=["single_teacher", "multi_sample", "multi_teacher"],
                         help="Augmentation mode")
     parser.add_argument("--api_key", type=str, default=None,
-                        help="API key for single-teacher mode")
-    parser.add_argument("--base_url", type=str, default="https://api3.wlai.vip/v1")
-    parser.add_argument("--model", type=str, default="deepseek-v3.2")
+                        help="API key for single-teacher CLI fallback. Prefer configs/teachers.yaml.")
+    parser.add_argument("--base_url", type=str, default="https://token-plan-cn.xiaomimimo.com/v1")
+    parser.add_argument("--model", type=str, default=None)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--batch_size", type=int, default=10)
     parser.add_argument("--resume", type=_str2bool, nargs="?", const=True, default=True)
@@ -1490,27 +1619,49 @@ def main():
     teachers = None
     client = None
 
-    if args.mode in ("multi_teacher", "multi_sample") and args.teachers_config:
+    # All teacher clients are loaded through src/teacher_clients.py.
+    # deepseek_api.py is no longer required.
+    if args.teachers_config:
         teachers = load_teacher_pool(args.teachers_config, mode=args.mode)
-        if args.mode == "multi_teacher" and len(teachers) < 2:
+        if args.mode in ("multi_teacher", "multi_sample") and len(teachers) < 2:
             raise ValueError(
-                f"multi_teacher mode requires at least 2 available teachers, got {len(teachers)}"
-            )
-        if args.mode == "multi_sample" and len(teachers) < 2:
-            raise ValueError(
-                f"multi_sample mode should produce at least 2 teacher samples, got {len(teachers)}"
+                f"{args.mode} mode requires at least 2 available teachers/samples, got {len(teachers)}"
             )
         client = teachers[0]
-        logger.info(f"Loaded {len(teachers)} teachers from {args.teachers_config}")
+        logger.info(f"Loaded {len(teachers)} teacher client(s) from {args.teachers_config}")
     else:
+        # Backward-compatible CLI fallback. Prefer --teachers_config because it
+        # keeps base_url/api_key/model together in configs/teachers.yaml.
         if args.mode in ("multi_teacher", "multi_sample"):
             raise ValueError(f"{args.mode} mode requires --teachers_config")
-        api_key = args.api_key or os.environ.get("DEEPSEEK_API_KEY")
+
+        api_key = (
+            args.api_key
+            or os.environ.get("TEACHER_API_KEY")
+            or os.environ.get("API_KEY")
+        )
         if not api_key:
-            raise ValueError("DEEPSEEK_API_KEY not set")
-        client = DeepSeekClient(api_key=api_key, base_url=args.base_url, model=args.model)
+            raise ValueError(
+                "No API key provided. Use --teachers_config configs/teachers.yaml, "
+                "or pass --api_key, or set TEACHER_API_KEY/API_KEY."
+            )
+
+        if not args.model:
+            raise ValueError(
+                "Single-teacher CLI fallback requires --model. "
+                "Recommended: use --teachers_config configs/teachers.yaml instead."
+            )
+
+        cfg = TeacherConfig(
+            name="single_teacher",
+            model=args.model,
+            api_key=api_key,
+            base_url=args.base_url,
+            temperature=args.temperature,
+        )
+        client = TeacherClient(cfg)
         teachers = [client]
-        logger.info(f"Single-teacher mode: {args.model}")
+        logger.info(f"Single-teacher mode through teacher_clients.py: {args.model}")
 
     augment_dataset_sprd(
         dataset_path=args.dataset_path,

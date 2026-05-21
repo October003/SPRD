@@ -29,7 +29,7 @@ _ENTITY_DESCRIPTIONS = {
     "QTL": "quantitative trait loci (e.g., qPH3.1)",
     "MRK": "molecular markers (e.g., SSR-Xgwm20, SNP marker)",
     "CHR": "chromosomes or chromosome regions (e.g., Chr1, chromosome 2H)",
-    "BM": "breeding methods or selection methods (e.g., 杂交育种, 回交, marker-assisted selection)",
+    "BM": "breeding, selection, and genetic/statistical analysis methods (e.g., 杂交育种, 回交, marker-assisted selection, GWAS, genome-wide association study, LD/linkage disequilibrium, genetic structure, population structure, clustering, phylogeny, PCA, kinship analysis, haplotype analysis, QTL mapping, association mapping)",
     "CROSS": "parent lines or cross combinations (e.g., A×B, female parent × male parent)",
     "ABS": "abiotic stress (e.g., 干旱胁迫, 盐胁迫, low temperature)",
     "BIS": "biotic stress (e.g., 螟虫, 蚜虫, disease/pathogen stress)",
@@ -182,35 +182,23 @@ def format_relation_schema(schema: dict) -> str:
     return "\n".join(lines)
 
 def format_entity_types(schema: dict) -> str:
-    """Format entity types for prompt injection.
-
-    Supports either:
-    - {"entity_types": {"VAR", "GENE"}}
-    - {"entity_types": {"VAR": "variety description", ...}}
-    - {"entity_descriptions": {"VAR": "..."}}
-    """
-    entity_types = schema.get("entity_types", set()) if schema else set()
-    schema_desc = schema.get("entity_descriptions", {}) if schema else {}
+    entity_types = schema.get("entity_types", {})
+    lines = []
 
     if isinstance(entity_types, dict):
-        types = sorted(str(k) for k in entity_types.keys())
+        for label, info in entity_types.items():
+            if isinstance(info, dict):
+                name = info.get("name", "")
+                desc = info.get("desc", "")
+                examples = info.get("examples", [])
+                line = f"{label}: {name} - {desc}"
+                if examples:
+                    line += f" Examples: {', '.join(map(str, examples[:12]))}"
+                lines.append(line)
+            else:
+                lines.append(str(label))
     else:
-        types = _as_sorted_list(entity_types)
-
-    lines: list[str] = []
-    for etype in types:
-        custom_desc = ""
-        if isinstance(entity_types, dict):
-            raw = entity_types.get(etype)
-            if isinstance(raw, str):
-                custom_desc = raw
-            elif isinstance(raw, dict):
-                custom_desc = raw.get("description", "") or raw.get("desc", "")
-        if not custom_desc and isinstance(schema_desc, dict):
-            custom_desc = str(schema_desc.get(etype, ""))
-
-        desc = custom_desc or _ENTITY_DESCRIPTIONS.get(etype, "")
-        lines.append(f"{etype} — {desc}" if desc else etype)
+        lines = sorted(map(str, entity_types))
 
     return "\n".join(lines)
 
@@ -232,6 +220,17 @@ Gold entities:
 
 Allowed entity types:
 {entity_types_description}
+
+BM-specific rule:
+- BM includes both breeding operations and genetic/statistical analysis methods.
+- Treat GWAS, genome-wide association study, LD/linkage disequilibrium, genetic structure,
+  population structure, clustering, phylogeny, PCA, kinship analysis, haplotype analysis,
+  QTL mapping, association mapping, genome scan, and marker-assisted selection as valid BM
+  candidates when the span is explicitly present in the text.
+- Do not mark these spans as wrong_type only because they are computational, statistical,
+  or analytical methods.
+- For NER evidence, [EVIDENCE_SPAN] must be the exact entity span, not the whole sentence;
+  put surrounding words in [CONTEXT_TRIGGER].
 
 Output rules:
 - Output exactly one block for each gold entity, in the same order as the gold list.
@@ -302,6 +301,17 @@ Text:
 
 Candidate entities to verify:
 {candidates}
+
+BM-specific rule:
+- BM includes both breeding operations and genetic/statistical analysis methods.
+- Treat GWAS, genome-wide association study, LD/linkage disequilibrium, genetic structure,
+  population structure, clustering, phylogeny, PCA, kinship analysis, haplotype analysis,
+  QTL mapping, association mapping, genome scan, and marker-assisted selection as valid BM
+  candidates when the span is explicitly present in the text.
+- Do not mark these spans as wrong_type only because they are computational, statistical,
+  or analytical methods.
+- For NER evidence, [EVIDENCE_SPAN] must be the exact entity span, not the whole sentence;
+  put surrounding words in [CONTEXT_TRIGGER].
 
 Decision rule:
 A candidate is [SUPPORTED] Yes only if BOTH conditions hold:
@@ -432,6 +442,17 @@ Text:
 
 Allowed entity types:
 {entity_types_description}
+
+BM-specific rule:
+- BM includes both breeding operations and genetic/statistical analysis methods.
+- Treat GWAS, genome-wide association study, LD/linkage disequilibrium, genetic structure,
+  population structure, clustering, phylogeny, PCA, kinship analysis, haplotype analysis,
+  QTL mapping, association mapping, genome scan, and marker-assisted selection as valid BM
+  candidates when the span is explicitly present in the text.
+- Do not mark these spans as wrong_type only because they are computational, statistical,
+  or analytical methods.
+- For NER evidence, [EVIDENCE_SPAN] must be the exact entity span, not the whole sentence;
+  put surrounding words in [CONTEXT_TRIGGER].
 
 Extraction rules:
 - Extract only exact contiguous spans from the text.

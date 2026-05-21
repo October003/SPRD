@@ -1,11 +1,12 @@
-# Minimal SPRD teacher config.
+# SPRD Multi-Teacher Pool Configuration
 #
-# 一个 base_url 中转站 + 一个 api_key。
-# 更换模型时只改 model 字段。
-# 注意：真实 key 不要提交到公开仓库。
+# Usage:
+#   MODE=multi_sample TEACHERS_CONFIG=configs/teachers.yaml bash scripts/01_augment_sprd.sh
+#
+# 注意：api_key 直接写在这里，不要提交到公开仓库。
 
-base_url: https://token-plan-cn.xiaomimimo.com/v1
-api_key: "PUT_YOUR_API_KEY_HERE"
+api_key: "sk-lCW6tJ00kxwKrLpJ3zDuZthgDq4PyZfbwnE7Quf1yu82sINH"
+base_url: https://api3.wlai.vip/v1
 
 max_tokens: 4096
 timeout: 120
@@ -19,21 +20,21 @@ system_prompt: >-
 # multi_teacher: 同一个中转站，不同模型；或同一模型不同温度。
 teachers:
   - name: teacher_low_temp
-    model: "PUT_MODEL_NAME_HERE"
+    model: deepseek-v3.2
     temperature: 0.2
     enabled: true
 
   - name: teacher_mid_temp
-    model: "PUT_MODEL_NAME_HERE"
+    model: deepseek-v3.2
     temperature: 0.6
     enabled: true
 
 # multi_sample: 一个模型，多温度采样。
 multi_sample:
-  name_prefix: same_model_sample
-  model: "PUT_MODEL_NAME_HERE"
+  name_prefix: deepseek_v3_sample
+  model: deepseek-v3.2
   temperatures: [0.2, 0.6, 1.0]
 
 # single_teacher debug 用。
-model: "PUT_MODEL_NAME_HERE"
+model: deepseek-v3.2
 temperature: 0.3

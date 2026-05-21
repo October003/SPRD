@@ -71,8 +71,32 @@ entity_types:
     name: 染色体
     desc: 染色体编号或名称
   BM:
-    name: 育种方法
-    desc: 杂交、选择、诱变等育种手段
+    name: breeding_or_genetic_analysis_method
+    desc: >
+      育种方法、遗传分析方法、群体结构分析方法、关联分析方法、
+      定位分析方法、进化/聚类/系统发育分析方法。
+      包括 hybridization, selection, backcrossing, mutation breeding,
+      GWAS, genome-wide association study, linkage disequilibrium / LD,
+      genetic structure, population structure, clustering, phylogeny,
+      PCA, kinship analysis, haplotype analysis, QTL mapping, association mapping.
+    examples:
+      - genome-wide association study
+      - GWAS
+      - linkage disequilibrium
+      - LD
+      - genetic structure
+      - population structure
+      - clustering
+      - phylogeny
+      - QTL mapping
+      - association mapping
+      - PCA
+      - kinship analysis
+      - haplotype analysis
+      - marker-assisted selection
+      - hybridization
+      - backcrossing
+      - mutation breeding
   CROSS:
     name: 亲本/杂交组合
     desc: 杂交亲本或组合名称
