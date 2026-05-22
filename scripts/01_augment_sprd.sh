@@ -16,6 +16,7 @@ TEACHERS_CONFIG="${TEACHERS_CONFIG:-configs/teachers.yaml}"
 
 MODE="${MODE:-multi_teacher}"   # multi_teacher | multi_sample | single_teacher
 BATCH_SIZE="${BATCH_SIZE:-10}"
+NUM_WORKERS="${NUM_WORKERS:-4}"
 RESUME="${RESUME:-true}"
 SEED="${SEED:-42}"
 
@@ -29,6 +30,7 @@ echo "  dataset: ${DATASET_PATH}"
 echo "  output:  ${OUTPUT_PATH}"
 echo "  schema:  ${SCHEMA_CONFIG}"
 echo "  mode:    ${MODE}"
+echo "  workers: ${NUM_WORKERS}"
 
 if [[ "${MODE}" == "single_teacher" ]]; then
   python src/augment_sprd.py \
@@ -40,6 +42,7 @@ if [[ "${MODE}" == "single_teacher" ]]; then
     --model "${MODEL}" \
     --temperature "${TEMPERATURE}" \
     --batch_size "${BATCH_SIZE}" \
+    --num_workers "${NUM_WORKERS}" \
     --resume "${RESUME}" \
     --config "${SCHEMA_CONFIG}" \
     --seed "${SEED}"
@@ -50,6 +53,7 @@ else
     --mode "${MODE}" \
     --teachers_config "${TEACHERS_CONFIG}" \
     --batch_size "${BATCH_SIZE}" \
+    --num_workers "${NUM_WORKERS}" \
     --resume "${RESUME}" \
     --config "${SCHEMA_CONFIG}" \
     --seed "${SEED}"

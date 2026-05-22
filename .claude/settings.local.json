@@ -229,7 +229,21 @@
       "Bash(curl -sL \"https://arxiv.org/abs/2602.01064\" -o \"knowledge_purification.html\")",
       "Bash(curl -sL \"https://arxiv.org/pdf/2405.13014\" -o \"qcrd.pdf\")",
       "Bash(curl -sL --connect-timeout 30 --max-time 120 \"https://arxiv.org/pdf/2602.01064\" -o \"knowledge_purification.pdf\")",
-      "Bash(echo \"Exit: $?\")"
+      "Bash(echo \"Exit: $?\")",
+      "Bash(python -c ' *)",
+      "Bash(bash scripts/01_augment_sprd.sh)",
+      "Bash(MODE=multi_sample TEACHERS_CONFIG=configs/teachers.yaml DATASET_PATH=dataset/train.json OUTPUT_PATH=dataset/train_sprd_augmented.json SCHEMA_CONFIG=configs/schema.yaml BATCH_SIZE=10 RESUME=true SEED=42 bash *)",
+      "Bash(awk '{print $8, $9, $10, $11}')",
+      "Bash(awk '{print \"CPU:\", $3\"%\", \"MEM:\", $4\"%\", \"TIME:\", $10}')",
+      "Bash(awk '{print \"CPU:\", $3\"%\", \"TIME:\", $10}')",
+      "Bash(awk '{print \"Recv-Q:\", $2, \"Send-Q:\", $3}')",
+      "Bash(awk '{print \"PID:\", $2, \"CPU:\", $3\"%\", \"TIME:\", $10}')",
+      "Bash(awk '{print $4}')",
+      "Bash(awk '{print \"CPU:\", $3\"%\", \"TIME:\", $10, \"RSS:\", $6\"KB\"}')",
+      "Bash(kill 22046 22044)",
+      "Bash(awk '{print \"Recv-Q:\", $2, \"Port:\", $4}')",
+      "Bash(kill 19610 19603)",
+      "Bash(awk '{print \"PID:\", $2, \"CPU:\", $3\"%\"}')"
     ]
   }
 }

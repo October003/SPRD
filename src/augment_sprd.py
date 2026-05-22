@@ -13,6 +13,7 @@ import random
 import logging
 import argparse
 from typing import List, Dict, Any, Set, Tuple, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from teacher_clients import TeacherClient, TeacherConfig, load_teacher_pool
 from data_loader import (
@@ -1475,6 +1476,34 @@ def augment_sample_sprd(
     return results
 
 
+def _process_one_sample(
+    primary_client,
+    sample: Dict,
+    task_type: str,
+    multi_teacher_clients,
+    schema: dict,
+    sample_idx: int,
+) -> Tuple[Optional[Dict], List[Dict]]:
+    """Process a single sample/task pair.
+
+    Important for resume:
+    if a job fails, return None instead of an empty augmented record. The caller
+    will not checkpoint failed jobs, so they can be retried on the next run.
+    """
+    try:
+        augmented, hard_negatives = augment_sample_for_task(
+            primary_client,
+            sample,
+            task_type,
+            multi_teacher_clients,
+            schema=schema,
+        )
+        return augmented, hard_negatives
+    except Exception as e:
+        logger.error(f"Error processing sample {sample_idx} task={task_type}: {e}")
+        return None, []
+
+
 def augment_dataset_sprd(
     dataset_path: str,
     output_path: str,
@@ -1483,11 +1512,13 @@ def augment_dataset_sprd(
     resume: bool = True,
     batch_size: int = 10,
     schema: dict = None,
+    num_workers: int = 4,
 ):
     """SPRD augmentation pipeline for the full dataset.
 
     Resume is task-aware: if a text/task pair has already been produced, it is
     skipped instead of regenerating and appending duplicates.
+    Uses ThreadPoolExecutor for parallel API calls (num_workers threads).
     """
     data = load_jsonl(dataset_path)
     results: List[Dict[str, Any]] = []
@@ -1510,12 +1541,17 @@ def augment_dataset_sprd(
     n_teachers = len(teachers) if teachers else 1
     logger.info(
         f"Augmentation mode: {'multi-teacher' if multi_teacher_clients else 'single-teacher'} "
-        f"({n_teachers} teachers)"
+        f"({n_teachers} teachers, {num_workers} parallel workers)"
     )
+    if num_workers > 4:
+        logger.warning(
+            "num_workers=%s may trigger API rate limits; start with 2-4 unless your gateway allows more.",
+            num_workers,
+        )
 
-    processed_count = 0
+    # Build list of pending (sample_idx, task_type) pairs
+    pending_jobs = []
     skipped_count = 0
-
     for i, sample in enumerate(data):
         needed_tasks = []
         if sample.get("entities"):
@@ -1532,56 +1568,75 @@ def augment_dataset_sprd(
 
         if not pending_tasks:
             skipped_count += 1
-            continue
+        else:
+            for task_type in pending_tasks:
+                pending_jobs.append((i, sample, task_type))
 
-        for task_type in pending_tasks:
-            try:
-                augmented, hard_negatives = augment_sample_for_task(
-                    primary_client,
-                    sample,
-                    task_type,
-                    multi_teacher_clients,
-                    schema=schema,
-                )
+    logger.info(f"Pending jobs: {len(pending_jobs)}, skipped: {skipped_count}")
+    processed_count = 0
+    failed_count = 0
+    num_workers = max(1, int(num_workers or 1))
+
+    # Process in parallel batches
+    with ThreadPoolExecutor(max_workers=num_workers) as executor:
+        # Submit jobs in batches for periodic checkpointing
+        for batch_start in range(0, len(pending_jobs), batch_size):
+            batch = pending_jobs[batch_start:batch_start + batch_size]
+
+            futures = {
+                executor.submit(
+                    _process_one_sample,
+                    primary_client, sample, task_type,
+                    multi_teacher_clients, schema, sample_idx,
+                ): (sample_idx, task_type)
+                for sample_idx, sample, task_type in batch
+            }
+
+            for future in as_completed(futures):
+                sample_idx, task_type = futures[future]
+                try:
+                    augmented, hard_negatives = future.result()
+                except Exception as e:
+                    failed_count += 1
+                    logger.error(
+                        f"Worker crashed for sample {sample_idx} task={task_type}: {e}"
+                    )
+                    continue
+
+                if augmented is None:
+                    failed_count += 1
+                    logger.warning(
+                        f"Job failed and will be retried on resume: "
+                        f"sample={sample_idx}, task={task_type}"
+                    )
+                    continue
+
                 key = (augmented.get("text", ""), augmented.get("task_type", ""))
                 if key not in existing_task_keys:
                     results.append(augmented)
                     existing_task_keys.add(key)
                     results.extend(hard_negatives)
                     processed_count += 1
-            except Exception as e:
-                logger.error(f"Error processing sample {i} task={task_type}: {e}")
-                result = dict(sample)
-                result["task_type"] = task_type
-                result["forward_reasoning"] = ""
-                result["purified_evidence"] = ""
-                result["purified_entities"] = []
-                result["purified_relations"] = []
-                result["verify_examples"] = []
-                result["contrastive_candidates"] = []
-                result["verification_consistent"] = False
-                result["is_consistent"] = False
-                result["is_hard_negative"] = False
-                result["purification_report"] = {"error": str(e)}
-                results.append(result)
-                existing_task_keys.add((result.get("text", ""), task_type))
 
-        if processed_count and processed_count % batch_size == 0:
+            # Save checkpoint after each batch
             save_augmented(results, output_path)
             logger.info(
-                f"Processed {processed_count} task records, skipped {skipped_count} raw samples, "
+                f"Batch done. Processed {processed_count} new task records, "
+                f"failed {failed_count} jobs, "
+                f"skipped {skipped_count} raw samples, "
                 f"saved checkpoint ({len(results)} total records)"
             )
 
-        if (i + 1) % 100 == 0:
-            for t in (teachers or [primary_client]):
-                stats = t.get_stats() if hasattr(t, "get_stats") else {}
-                logger.info(f"  {stats}")
+            if (batch_start + batch_size) % (batch_size * 10) == 0:
+                for t in (teachers or [primary_client]):
+                    stats = t.get_stats() if hasattr(t, "get_stats") else {}
+                    logger.info(f"  {stats}")
 
     save_augmented(results, output_path)
     logger.info(
         f"Done. Raw samples={len(data)}, processed_task_records={processed_count}, "
-        f"skipped_raw_samples={skipped_count}, total_records={len(results)}"
+        f"failed_jobs={failed_count}, skipped_raw_samples={skipped_count}, "
+        f"total_records={len(results)}"
     )
     return results
 
@@ -1601,6 +1656,8 @@ def main():
     parser.add_argument("--model", type=str, default=None)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--batch_size", type=int, default=10)
+    parser.add_argument("--num_workers", type=int, default=4,
+                        help="Number of parallel workers for API calls")
     parser.add_argument("--resume", type=_str2bool, nargs="?", const=True, default=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--config", type=str, default=None,
@@ -1623,10 +1680,19 @@ def main():
     # deepseek_api.py is no longer required.
     if args.teachers_config:
         teachers = load_teacher_pool(args.teachers_config, mode=args.mode)
+
+        # In single_teacher mode, explicitly use only the first available
+        # teacher even if configs/teachers.yaml contains multiple enabled entries.
+        # Otherwise augment_dataset_sprd() would see len(teachers) > 1 and
+        # silently switch into the multi-teacher branch.
+        if args.mode == "single_teacher":
+            teachers = teachers[:1]
+
         if args.mode in ("multi_teacher", "multi_sample") and len(teachers) < 2:
             raise ValueError(
                 f"{args.mode} mode requires at least 2 available teachers/samples, got {len(teachers)}"
             )
+
         client = teachers[0]
         logger.info(f"Loaded {len(teachers)} teacher client(s) from {args.teachers_config}")
     else:
@@ -1671,6 +1737,7 @@ def main():
         resume=args.resume,
         batch_size=args.batch_size,
         schema=schema,
+        num_workers=args.num_workers,
     )
 
 

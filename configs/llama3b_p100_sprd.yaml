@@ -1,0 +1,83 @@
+# SPRD training config for Llama-3.2-3B-Instruct on 8x P100 16GB.
+# P100: no bf16, no tf32, no flash attention.
+
+# Model
+model_name: /data/users/ysj/Code/models/Llama-3.2-3B-Instruct
+model_type: causal
+low_cpu_mem_usage: true
+
+# Data
+dataset_dir: dataset
+augmented_path: dataset/train_sprd_augmented.json
+pipeline_re: true
+max_input_length: 1536
+max_output_length: 512
+
+# Training
+num_epochs: 3.0
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 4
+learning_rate: 2e-5
+weight_decay: 0.0
+warmup_ratio: 0.03
+max_grad_norm: 1.0
+optim: adamw_torch
+lr_scheduler_type: cosine
+
+# P100 precision
+fp16: true
+bf16: false
+tf32: false
+gradient_checkpointing: true
+torch_compile: false
+
+# Dataloader
+dataloader_num_workers: 4
+dataloader_pin_memory: true
+dataloader_persistent_workers: false
+
+# Eval / Save
+eval_strategy: steps
+eval_steps: 500
+save_steps: 500
+save_total_limit: 3
+logging_steps: 20
+report_to: none
+
+# Multi-GPU / DeepSpeed
+use_deepspeed: true
+deepspeed_config: configs/ds_zero2_sprd.json
+ddp_find_unused_parameters: false
+ddp_broadcast_buffers: false
+ddp_bucket_cap_mb: 25
+ddp_timeout: 1800
+save_on_each_node: false
+
+# LoRA
+use_lora: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules: q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj
+merge_lora_after_train: false
+
+# SPRD
+sprd_enabled: true
+ner_alpha: 0.85
+ner_beta: 0.10
+ner_gamma: 0.05
+re_alpha: 0.60
+re_beta: 0.20
+re_gamma: 0.10
+schema_config_path: configs/schema.yaml
+
+# Contrastive
+contrastive_enabled: true
+contrastive_lambda: 0.15
+contrastive_margin: 0.5
+contrastive_temperature: 1.5
+contrastive_sample_interval: 500
+
+# Output
+output_dir: outputs/llama3b_sprd_p100
