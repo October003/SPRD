@@ -243,7 +243,9 @@
       "Bash(kill 22046 22044)",
       "Bash(awk '{print \"Recv-Q:\", $2, \"Port:\", $4}')",
       "Bash(kill 19610 19603)",
-      "Bash(awk '{print \"PID:\", $2, \"CPU:\", $3\"%\"}')"
+      "Bash(awk '{print \"PID:\", $2, \"CPU:\", $3\"%\"}')",
+      "Bash(cp *)",
+      "Bash(git -C \"/public/home/huzhiwei/Code/ysj_code/SPRD\" diff --no-index -- /dev/null \"/public/home/huzhiwei/Code/ysj_code/SPRD/.git/lost-found/other/476fda4b5aff397dec5e814f05267f78b4b237e7\")"
     ]
   }
 }

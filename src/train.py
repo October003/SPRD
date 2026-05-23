@@ -329,6 +329,10 @@ def _causal_tokenize_pair(tokenizer, inputs, outputs, max_input_len, max_output_
     For each sample: concatenate [input_ids + output_ids + eos], mask input part in labels with -100.
     Returns dict with input_ids, attention_mask, labels.
     """
+    # Ensure all inputs are strings
+    inputs = [str(x) if x is not None else "" for x in inputs]
+    outputs = [str(x) if x is not None else "" for x in outputs]
+
     input_enc = tokenizer(inputs, max_length=max_input_len, truncation=True, padding=False)
     output_enc = tokenizer(outputs, max_length=max_output_len, truncation=True, padding=False)
 
@@ -470,54 +474,50 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
     model_inputs["vr_labels"] = vr_enc["labels"]
 
     # Contrastive learning: RE-only, positive samples (forward_reasoning -> linearized)
-    # Only for non-verify samples
+    # Always return the same fields so datasets.map sees a stable schema.
     forward_reasonings = _fill_none(examples.get("forward_reasoning"), [""] * len(inputs))
     re_mask = [t == "re" and not iv and bool(fr and fr.strip()) for t, fr, iv in zip(task_types, forward_reasonings, is_verify)]
-    has_contrastive = any(re_mask)
-    if has_contrastive:
-        cl_pos_texts = [f"contrastive: {inp}" if mask else "" for inp, mask in zip(inputs, re_mask)]
-        cl_pos_texts = _apply_chat_template(tokenizer, cl_pos_texts, has_chat_template)
-        cl_pos_enc = _causal_tokenize_pair(tokenizer, cl_pos_texts, forward_reasonings, max_input_len, max_output_len)
-        for i in range(len(cl_pos_enc["labels"])):
-            if not re_mask[i]:
-                cl_pos_enc["labels"][i] = [-100] * len(cl_pos_enc["labels"][i])
-        model_inputs["cl_pos_input_ids"] = cl_pos_enc["input_ids"]
-        model_inputs["cl_pos_attention_mask"] = cl_pos_enc["attention_mask"]
-        model_inputs["cl_pos_labels"] = cl_pos_enc["labels"]
+    cl_pos_texts = [f"contrastive: {inp}" if mask else "" for inp, mask in zip(inputs, re_mask)]
+    cl_pos_texts = _apply_chat_template(tokenizer, cl_pos_texts, has_chat_template)
+    cl_pos_enc = _causal_tokenize_pair(tokenizer, cl_pos_texts, forward_reasonings, max_input_len, max_output_len)
+    for i in range(len(cl_pos_enc["labels"])):
+        if not re_mask[i]:
+            cl_pos_enc["labels"][i] = [-100] * len(cl_pos_enc["labels"][i])
+    model_inputs["cl_pos_input_ids"] = cl_pos_enc["input_ids"]
+    model_inputs["cl_pos_attention_mask"] = cl_pos_enc["attention_mask"]
+    model_inputs["cl_pos_labels"] = cl_pos_enc["labels"]
+    model_inputs["cl_neg_input_ids"] = pred_enc["input_ids"]
+    model_inputs["cl_neg_attention_mask"] = pred_enc["attention_mask"]
+    model_inputs["cl_neg_labels"] = pred_enc["labels"]
 
-        model_inputs["cl_neg_input_ids"] = pred_enc["input_ids"]
-        model_inputs["cl_neg_attention_mask"] = pred_enc["attention_mask"]
-        model_inputs["cl_neg_labels"] = pred_enc["labels"]
-
-    # Candidate-level contrastive (QCRD migration): separate pos/neg inputs
+    # Candidate-level contrastive (QCRD migration): separate pos/neg inputs.
+    # Keep these fields present for every batch and mask inactive samples.
     cl_cand_pos_inputs_raw = examples.get("cl_cand_pos_input", [""] * len(inputs))
     cl_cand_neg_inputs_raw = examples.get("cl_cand_neg_input", [""] * len(inputs))
     cl_cand_pos_targets = examples.get("cl_cand_pos_target", [""] * len(inputs))
     cl_cand_neg_targets = examples.get("cl_cand_neg_target", [""] * len(inputs))
     has_cl_cand = [bool(c and c.strip()) for c in cl_cand_pos_inputs_raw]
-    if any(has_cl_cand):
-        # Positive pair: pos_input → supported
-        cl_cand_pos_texts = _apply_chat_template(tokenizer, cl_cand_pos_inputs_raw, has_chat_template)
-        cl_cand_pos_enc = _causal_tokenize_pair(tokenizer, cl_cand_pos_texts, cl_cand_pos_targets, max_input_len, max_output_len)
-        for i in range(len(cl_cand_pos_enc["labels"])):
-            if not has_cl_cand[i]:
-                cl_cand_pos_enc["labels"][i] = [-100] * len(cl_cand_pos_enc["labels"][i])
-        model_inputs["cl_cand_pos_input_ids"] = cl_cand_pos_enc["input_ids"]
-        model_inputs["cl_cand_pos_attention_mask"] = cl_cand_pos_enc["attention_mask"]
-        model_inputs["cl_cand_pos_labels"] = cl_cand_pos_enc["labels"]
-        # Negative pair: neg_input (different candidate) → unsupported
-        cl_cand_neg_texts = _apply_chat_template(tokenizer, cl_cand_neg_inputs_raw, has_chat_template)
-        cl_cand_neg_enc = _causal_tokenize_pair(tokenizer, cl_cand_neg_texts, cl_cand_neg_targets, max_input_len, max_output_len)
-        for i in range(len(cl_cand_neg_enc["labels"])):
-            if not has_cl_cand[i]:
-                cl_cand_neg_enc["labels"][i] = [-100] * len(cl_cand_neg_enc["labels"][i])
-        model_inputs["cl_cand_neg_input_ids"] = cl_cand_neg_enc["input_ids"]
-        model_inputs["cl_cand_neg_attention_mask"] = cl_cand_neg_enc["attention_mask"]
-        model_inputs["cl_cand_neg_labels"] = cl_cand_neg_enc["labels"]
 
-        # P1-5: Pass quality scores through (not tokenized, just carried)
-        cl_cand_quality = examples.get("cl_cand_quality", [1.0] * len(inputs))
-        model_inputs["cl_cand_quality"] = cl_cand_quality
+    cl_cand_pos_texts = _apply_chat_template(tokenizer, cl_cand_pos_inputs_raw, has_chat_template)
+    cl_cand_pos_enc = _causal_tokenize_pair(tokenizer, cl_cand_pos_texts, cl_cand_pos_targets, max_input_len, max_output_len)
+    for i in range(len(cl_cand_pos_enc["labels"])):
+        if not has_cl_cand[i]:
+            cl_cand_pos_enc["labels"][i] = [-100] * len(cl_cand_pos_enc["labels"][i])
+    model_inputs["cl_cand_pos_input_ids"] = cl_cand_pos_enc["input_ids"]
+    model_inputs["cl_cand_pos_attention_mask"] = cl_cand_pos_enc["attention_mask"]
+    model_inputs["cl_cand_pos_labels"] = cl_cand_pos_enc["labels"]
+
+    cl_cand_neg_texts = _apply_chat_template(tokenizer, cl_cand_neg_inputs_raw, has_chat_template)
+    cl_cand_neg_enc = _causal_tokenize_pair(tokenizer, cl_cand_neg_texts, cl_cand_neg_targets, max_input_len, max_output_len)
+    for i in range(len(cl_cand_neg_enc["labels"])):
+        if not has_cl_cand[i]:
+            cl_cand_neg_enc["labels"][i] = [-100] * len(cl_cand_neg_enc["labels"][i])
+    model_inputs["cl_cand_neg_input_ids"] = cl_cand_neg_enc["input_ids"]
+    model_inputs["cl_cand_neg_attention_mask"] = cl_cand_neg_enc["attention_mask"]
+    model_inputs["cl_cand_neg_labels"] = cl_cand_neg_enc["labels"]
+
+    cl_cand_quality = examples.get("cl_cand_quality", [1.0] * len(inputs))
+    model_inputs["cl_cand_quality"] = [float(q) if active else 0.0 for q, active in zip(cl_cand_quality, has_cl_cand)]
 
     # CODI: Student 任务 (隐空间推理)
     if codi_enabled:
