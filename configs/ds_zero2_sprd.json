@@ -4,22 +4,14 @@
   "gradient_accumulation_steps": "auto",
   "gradient_clipping": "auto",
   "zero_optimization": {
-    "stage": 2,
-    "offload_optimizer": {
-      "device": "none"
-    },
-    "allgather_partitions": true,
-    "allgather_bucket_size": 200000000,
-    "overlap_comm": true,
-    "reduce_scatter": true,
-    "reduce_bucket_size": 200000000,
-    "contiguous_gradients": true
+    "stage": 1,
+    "reduce_bucket_size": 200000000
   },
   "bf16": {
-    "enabled": "auto"
+    "enabled": false
   },
   "fp16": {
-    "enabled": "auto"
+    "enabled": false
   },
   "wall_clock_breakdown": false
 }

@@ -1,0 +1,92 @@
+# SPRD training config for Qwen2.5-1.5B-Instruct on P100.
+# Smaller model for testing SPRD pipeline.
+
+model_name: /data/users/ysj/Code/models/Qwen2.5-1.5B-Instruct
+model_type: causal
+low_cpu_mem_usage: true
+
+# Data
+dataset_dir: dataset
+augmented_path: dataset/train_sprd_augmented.json
+sprd_enabled: true
+pipeline_re: true
+max_input_length: 1024
+max_output_length: 384
+max_verify_examples_per_sample: 2
+max_hard_negative_samples: 1500
+
+# LoRA
+use_lora: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules: q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj
+merge_lora_after_train: false
+
+# Training
+num_epochs: 3
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 2.0e-5
+weight_decay: 0.0
+warmup_ratio: 0.03
+max_grad_norm: 1.0
+optim: adamw_torch
+lr_scheduler_type: cosine
+
+# P100 precision
+fp16: false
+bf16: false
+tf32: false
+gradient_checkpointing: true
+torch_compile: false
+
+# Dataloader
+dataloader_num_workers: 4
+dataloader_pin_memory: true
+dataloader_persistent_workers: false
+
+# Eval / Save
+eval_strategy: steps
+eval_steps: 500
+save_steps: 500
+save_total_limit: 3
+logging_steps: 20
+report_to: none
+
+# Multi-GPU / DeepSpeed
+use_deepspeed: false
+deepspeed_config: null
+ddp_find_unused_parameters: false
+ddp_broadcast_buffers: false
+ddp_bucket_cap_mb: 25
+ddp_timeout: 1800
+save_on_each_node: false
+
+# SPRD loss weights
+mode: combined
+ddp_static_loss: true
+disable_expl_loss: true
+ner_alpha: 1.0
+ner_beta: 0.0
+ner_gamma: 0.05
+re_alpha: 1.0
+re_beta: 0.0
+re_gamma: 0.10
+alpha: 1.0
+beta: 0.0
+gamma: 0.1
+
+# Contrastive
+contrastive_enabled: false
+contrastive_lambda: 0.15
+contrastive_margin: 0.5
+contrastive_temperature: 1.5
+contrastive_sample_interval: 500
+
+# Schema
+schema_config_path: configs/schema.yaml
+
+seed: 42
+output_dir: outputs/qwen1.5b_sprd_8gpu_verify_ddpsafe

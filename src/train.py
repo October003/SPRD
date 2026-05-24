@@ -7,6 +7,7 @@ from typing import Dict, Optional
 
 import torch
 import torch.distributed as dist
+import transformers
 from transformers import (
     AutoConfig, AutoModelForSeq2SeqLM, AutoModelForCausalLM,
     AutoTokenizer, Seq2SeqTrainingArguments, TrainingArguments, set_seed,
@@ -21,6 +22,39 @@ from schema import load_schema
 from utils import setup_logging
 
 logger = logging.getLogger(__name__)
+
+
+class LossLogCallback(transformers.trainer_callback.TrainerCallback):
+    """Write training logs as JSONL for reliable monitoring.
+
+    Example:
+        tail -f outputs/xxx/loss.log
+    """
+
+    def __init__(self, log_path: str):
+        self.log_path = log_path
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+
+    @staticmethod
+    def _to_jsonable(value):
+        try:
+            if value is None:
+                return None
+            if hasattr(value, "item"):
+                value = value.item()
+            return float(value)
+        except Exception:
+            return value
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if logs is None or not state.is_local_process_zero:
+            return
+        payload = {"step": int(state.global_step)}
+        for k, v in sorted(logs.items()):
+            payload[k] = self._to_jsonable(v)
+        with open(self.log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            f.flush()
 
 
 def _normalize_text(text: str) -> str:
@@ -172,6 +206,38 @@ def get_token_prefix(mode: str, task_type: str) -> Dict[str, str]:
     return prefixes[mode]
 
 
+def format_ner_predict_prompt(text: str) -> str:
+    return f"predict_ner: {text}\nFormat: [E] entity_text [T] entity_type\nOutput:"
+
+
+
+def format_re_predict_prompt(text: str, entities) -> str:
+    entity_items = [f"{e.get('text', '')} :: {e.get('label', '')}" for e in (entities or [])]
+    entity_block = " ; ".join(entity_items) if entity_items else "None"
+    return (
+        f"predict_re: {text}\n"
+        f"Candidates: {entity_block}\n"
+        "Format: [H] head_text [T] head_type [R] relation_type [O] tail_text [T] tail_type\n"
+        "Output:"
+    )
+
+
+class ProgressLogCallback(transformers.trainer_callback.TrainerCallback):
+    def __init__(self):
+        self._last_logged_step = -1
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if not state.is_local_process_zero or not logs:
+            return
+        total_steps = int(state.max_steps or 0)
+        step = int(state.global_step or 0)
+        if total_steps <= 0 or step <= 0 or step == self._last_logged_step:
+            return
+        self._last_logged_step = step
+        pct = 100.0 * step / max(total_steps, 1)
+        logger.info(f"Training progress: {step}/{total_steps} ({pct:.1f}%)")
+
+
 def _fill_none(values, fallback):
     """Replace None or empty values in a list with corresponding fallback values."""
     if values is None:
@@ -179,10 +245,47 @@ def _fill_none(values, fallback):
     return [v if v else f for v, f in zip(values, fallback)]
 
 
+
+def _batched_get(examples, key, n, default=None):
+    values = examples.get(key)
+    if values is None:
+        return [default] * n
+    return values
+
+
+def _has_text(value) -> bool:
+    return bool(str(value or "").strip())
+
+
+def _is_verify_batch(task_types, examples, n):
+    hard_flags = _batched_get(examples, "is_hard_negative", n, False)
+    verify_flags = _batched_get(examples, "is_verify_sample", n, False)
+    verify_inputs = _batched_get(examples, "verify_input", n, "")
+    verify_targets = _batched_get(examples, "verify_target", n, "")
+    result = []
+    for t, hn, vf, vin, vtgt in zip(task_types, hard_flags, verify_flags, verify_inputs, verify_targets):
+        t = str(t or "").strip().lower()
+        result.append(
+            t.startswith("verify_")
+            or bool(hn)
+            or bool(vf)
+            or _has_text(vin)
+            or _has_text(vtgt)
+        )
+    return result
+
+
+def _mask_labels_for_indices(label_ids, mask_flags):
+    for i, flag in enumerate(mask_flags):
+        if flag and i < len(label_ids):
+            label_ids[i] = [-100] * len(label_ids[i])
+    return label_ids
+
+
 def tokenize_step_by_step(examples, tokenizer, max_input_len, max_output_len):
     """Tokenize for step-by-step mode: predict + explain tasks."""
     inputs = examples["text"]
-    linearized = examples["linearized"]
+    linearized = [x if x is not None else "" for x in examples["linearized"]]
     task_types = examples["task_type"]
 
     # Predict task
@@ -202,6 +305,7 @@ def tokenize_step_by_step(examples, tokenizer, max_input_len, max_output_len):
     # Aux labels: rationale for explain (use forward_reasoning if available, else linearized)
     rationales = _fill_none(examples.get("forward_reasoning"), linearized)
     aux_labels = tokenizer(rationales, max_length=max_output_len, truncation=True, padding=False)
+    aux_labels["input_ids"] = _mask_labels_for_indices(aux_labels["input_ids"], is_verify)
     model_inputs["aux_labels"] = aux_labels["input_ids"]
 
     model_inputs["task_type"] = task_types
@@ -211,7 +315,7 @@ def tokenize_step_by_step(examples, tokenizer, max_input_len, max_output_len):
 def tokenize_revthink(examples, tokenizer, max_input_len, max_output_len):
     """Tokenize for revthink mode: forward + backward_text + backward tasks."""
     inputs = examples["text"]
-    linearized = examples["linearized"]
+    linearized = [x if x is not None else "" for x in examples["linearized"]]
     task_types = examples["task_type"]
 
     # Forward task: text -> reasoning + extraction
@@ -238,6 +342,8 @@ def tokenize_revthink(examples, tokenizer, max_input_len, max_output_len):
     model_inputs["br_input_ids"] = br_enc["input_ids"]
     model_inputs["br_attention_mask"] = br_enc["attention_mask"]
     br_labels = tokenizer(backward_preds, max_length=max_output_len, truncation=True, padding=False)
+    br_mask = [iv or not _has_text(bp) for iv, bp in zip(is_verify, backward_preds)]
+    br_labels["input_ids"] = _mask_labels_for_indices(br_labels["input_ids"], br_mask)
     model_inputs["br_labels"] = br_labels["input_ids"]
 
     model_inputs["task_type"] = task_types
@@ -251,20 +357,28 @@ def tokenize_combined(examples, tokenizer, max_input_len, max_output_len, pipeli
         pipeline_re: If True, RE task uses pipeline mode (entities in input, only relations in output).
     """
     inputs = examples["text"]
-    linearized = examples["linearized"]
+    linearized = [x if x is not None else "" for x in examples["linearized"]]
     task_types = examples["task_type"]
     all_entities = examples.get("entities", [None] * len(inputs))
     all_relations = examples.get("relations", [None] * len(inputs))
 
+    # Separate verify samples from standard samples.
+    # Robust detection also catches hard negatives and explicit verify_input/verify_target records.
+    is_verify = _is_verify_batch(task_types, examples, len(inputs))
+
     # Predict task - for RE in pipeline mode, include gold entities in input
+    # Skip verify samples (they should not have predict loss)
     if pipeline_re:
         predict_inputs = []
         pipeline_labels = []
-        for inp, t, ents, rels, lin in zip(inputs, task_types, all_entities, all_relations, linearized):
-            if t == "re" and ents:
-                # Pipeline RE: input includes entities, output only relations
-                entity_str = " ".join([f"[E] {e['text']} [T] {e['label']}" for e in ents])
-                predict_inputs.append(f"predict_re: {inp} [SEP] {entity_str}")
+        for inp, t, ents, rels, lin, iv in zip(inputs, task_types, all_entities, all_relations, linearized, is_verify):
+            if iv:
+                # Verify samples: empty predict (no predict loss)
+                predict_inputs.append("")
+                pipeline_labels.append("")
+            elif t == "re" and ents:
+                # Pipeline RE: input uses candidate entity list, output only relations
+                predict_inputs.append(format_re_predict_prompt(inp, ents))
                 # Output only relations
                 if rels:
                     rel_str = " ".join([f"[H] {r['head']} [T] {r['head_type']} [R] {r['label']} [O] {r['tail']} [T] {r['tail_type']}" for r in rels])
@@ -272,32 +386,45 @@ def tokenize_combined(examples, tokenizer, max_input_len, max_output_len, pipeli
                 else:
                     pipeline_labels.append(lin)
             else:
-                predict_inputs.append(f"predict_{t}: {inp}")
+                if t == "ner":
+                    predict_inputs.append(format_ner_predict_prompt(inp))
+                else:
+                    predict_inputs.append(f"predict_{t}: {inp}")
                 pipeline_labels.append(lin)
         model_inputs = tokenizer(predict_inputs, max_length=max_input_len, truncation=True, padding=False)
         labels = tokenizer(pipeline_labels, max_length=max_output_len, truncation=True, padding=False)
     else:
-        predict_inputs = [f"predict_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+        predict_inputs = ["" if iv else f"predict_{t}: {inp}" for inp, t, iv in zip(inputs, task_types, is_verify)]
+        pipeline_labels = ["" if iv else lin for lin, iv in zip(linearized, is_verify)]
         model_inputs = tokenizer(predict_inputs, max_length=max_input_len, truncation=True, padding=False)
-        labels = tokenizer(linearized, max_length=max_output_len, truncation=True, padding=False)
+        labels = tokenizer(pipeline_labels, max_length=max_output_len, truncation=True, padding=False)
+
+    # Mask labels for verify samples (set to -100 so they don't contribute to predict loss)
+    for i in range(len(labels["input_ids"])):
+        if is_verify[i]:
+            labels["input_ids"][i] = [-100] * len(labels["input_ids"][i])
     model_inputs["labels"] = labels["input_ids"]
 
-    # Explain task
-    explain_inputs = [f"explain_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    # Explain task - skip verify samples
+    explain_inputs = ["" if iv else f"explain_{t}: {inp}" for inp, t, iv in zip(inputs, task_types, is_verify)]
     expl_enc = tokenizer(explain_inputs, max_length=max_input_len, truncation=True, padding=False)
     model_inputs["expl_input_ids"] = expl_enc["input_ids"]
     model_inputs["expl_attention_mask"] = expl_enc["attention_mask"]
     rationales = _fill_none(examples.get("forward_reasoning"), linearized)
+    rationales = ["" if iv else r for r, iv in zip(rationales, is_verify)]
     aux_labels = tokenizer(rationales, max_length=max_output_len, truncation=True, padding=False)
+    aux_labels["input_ids"] = _mask_labels_for_indices(aux_labels["input_ids"], is_verify)
     model_inputs["aux_labels"] = aux_labels["input_ids"]
 
-    # Forward reasoning task
+    # Forward reasoning task - skip verify samples
     forward_reasoning = _fill_none(examples.get("forward_reasoning"), linearized)
-    fr_inputs = [f"forward_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    forward_reasoning = ["" if iv else fr for fr, iv in zip(forward_reasoning, is_verify)]
+    fr_inputs = ["" if iv else f"forward_{t}: {inp}" for inp, t, iv in zip(inputs, task_types, is_verify)]
     fr_enc = tokenizer(fr_inputs, max_length=max_input_len, truncation=True, padding=False)
     model_inputs["fr_input_ids"] = fr_enc["input_ids"]
     model_inputs["fr_attention_mask"] = fr_enc["attention_mask"]
     fr_labels = tokenizer(forward_reasoning, max_length=max_output_len, truncation=True, padding=False)
+    fr_labels["input_ids"] = _mask_labels_for_indices(fr_labels["input_ids"], is_verify)
     model_inputs["fr_labels"] = fr_labels["input_ids"]
 
     # Backward reasoning task
@@ -308,7 +435,25 @@ def tokenize_combined(examples, tokenizer, max_input_len, max_output_len, pipeli
     model_inputs["br_input_ids"] = br_enc["input_ids"]
     model_inputs["br_attention_mask"] = br_enc["attention_mask"]
     br_labels = tokenizer(backward_preds, max_length=max_output_len, truncation=True, padding=False)
+    br_mask = [iv or not _has_text(bp) for iv, bp in zip(is_verify, backward_preds)]
+    br_labels["input_ids"] = _mask_labels_for_indices(br_labels["input_ids"], br_mask)
     model_inputs["br_labels"] = br_labels["input_ids"]
+
+    # Verify task (Module B): verify_input → verify_target
+    # For verify_* samples, this is the primary task
+    verify_inputs_raw = _batched_get(examples, "verify_input", len(inputs), "")
+    verify_targets_raw = _batched_get(examples, "verify_target", len(inputs), "")
+    has_verify = [_has_text(vi) and _has_text(vt) for vi, vt in zip(verify_inputs_raw, verify_targets_raw)]
+    vr_texts = [f"{t}: {vi}" if hv else "" for t, vi, hv in zip(task_types, verify_inputs_raw, has_verify)]
+    vr_enc = tokenizer(vr_texts, max_length=max_input_len, truncation=True, padding=False)
+    vr_labels_enc = tokenizer(verify_targets_raw, max_length=max_output_len, truncation=True, padding=False)
+    # Mask labels for samples without verify data
+    for i in range(len(vr_labels_enc["input_ids"])):
+        if not has_verify[i]:
+            vr_labels_enc["input_ids"][i] = [-100] * len(vr_labels_enc["input_ids"][i])
+    model_inputs["vr_input_ids"] = vr_enc["input_ids"]
+    model_inputs["vr_attention_mask"] = vr_enc["attention_mask"]
+    model_inputs["vr_labels"] = vr_labels_enc["input_ids"]
 
     model_inputs["task_type"] = task_types
     return model_inputs
@@ -387,13 +532,14 @@ def _apply_chat_template(tokenizer, texts, has_chat_template=True):
 def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len, pipeline_re=False, has_chat_template=True, codi_enabled=False, codi_num_thoughts=6):
     """Tokenize for CausalLM combined mode: predict + explain + forward + verify tasks."""
     inputs = examples["text"]
-    linearized = examples["linearized"]
+    linearized = [x if x is not None else "" for x in examples["linearized"]]
     task_types = examples["task_type"]
     all_entities = examples.get("entities", [None] * len(inputs))
     all_relations = examples.get("relations", [None] * len(inputs))
 
-    # Separate verify samples from standard samples
-    is_verify = [t.startswith("verify_") for t in task_types]
+    # Separate verify samples from standard samples.
+    # Robust detection also catches hard negatives and explicit verify_input/verify_target records.
+    is_verify = _is_verify_batch(task_types, examples, len(inputs))
 
     # Predict task — skip verify samples
     if pipeline_re:
@@ -404,15 +550,17 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
                 predict_texts.append("")
                 pipeline_labels.append("")
             elif t == "re" and ents:
-                entity_str = " ".join([f"[E] {e['text']} [T] {e['label']}" for e in ents])
-                predict_texts.append(f"predict_re: {inp} [SEP] {entity_str}")
+                predict_texts.append(format_re_predict_prompt(inp, ents))
                 if rels:
                     rel_str = " ".join([f"[H] {r['head']} [T] {r['head_type']} [R] {r['label']} [O] {r['tail']} [T] {r['tail_type']}" for r in rels])
                     pipeline_labels.append(rel_str)
                 else:
                     pipeline_labels.append(lin)
             else:
-                predict_texts.append(f"predict_{t}: {inp}")
+                if t == "ner":
+                    predict_texts.append(format_ner_predict_prompt(inp))
+                else:
+                    predict_texts.append(f"predict_{t}: {inp}")
                 pipeline_labels.append(lin)
     else:
         predict_texts = ["" if iv else f"predict_{t}: {inp}" for inp, t, iv in zip(inputs, task_types, is_verify)]
@@ -460,9 +608,9 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
     # Verify task (Module B): verify_input → verify_target
     # For verify_* samples, this is the primary task
     # For standard samples, this is an auxiliary task (skip if no verify data)
-    verify_inputs_raw = examples.get("verify_input", [""] * len(inputs))
-    verify_targets_raw = examples.get("verify_target", [""] * len(inputs))
-    has_verify = [bool(vi and vi.strip()) for vi in verify_inputs_raw]
+    verify_inputs_raw = _batched_get(examples, "verify_input", len(inputs), "")
+    verify_targets_raw = _batched_get(examples, "verify_target", len(inputs), "")
+    has_verify = [_has_text(vi) and _has_text(vt) for vi, vt in zip(verify_inputs_raw, verify_targets_raw)]
     vr_texts = [f"{t}: {vi}" if hv else "" for t, vi, hv in zip(task_types, verify_inputs_raw, has_verify)]
     vr_texts = _apply_chat_template(tokenizer, vr_texts, has_chat_template)
     vr_enc = _causal_tokenize_pair(tokenizer, vr_texts, verify_targets_raw, max_input_len, max_output_len)
@@ -527,10 +675,10 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
             if iv:
                 codi_student_texts.append("")
             elif t == "re" and pipeline_re and ents:
-                entity_str = " ".join([f"[E] {e['text']} [T] {e['label']}" for e in ents])
-                codi_student_texts.append(f"predict_re: {inp} [SEP] {entity_str} <bot>{ct_token} <eot>")
+                codi_student_texts.append(f"{format_re_predict_prompt(inp, ents)} <bot>{ct_token} <eot>")
             else:
-                codi_student_texts.append(f"predict_{t}: {inp} <bot>{ct_token} <eot>")
+                base_prompt = format_ner_predict_prompt(inp) if t == "ner" else f"predict_{t}: {inp}"
+                codi_student_texts.append(f"{base_prompt} <bot>{ct_token} <eot>")
         codi_student_texts = _apply_chat_template(tokenizer, codi_student_texts, has_chat_template)
         codi_enc = _causal_tokenize_pair(tokenizer, codi_student_texts, pipeline_labels, max_input_len, max_output_len)
         for i in range(len(codi_enc["labels"])):
@@ -684,6 +832,22 @@ def main():
         if evidence_masked:
             logger.info(f"Quality masking: masked evidence for {evidence_masked} inconsistent/low-quality samples")
         logger.info(f"Samples: {len(consistent)}, Hard negatives: {len(hard_negatives_list)}")
+
+        max_verify_examples_per_sample = cfg_get(cfg, "max_verify_examples_per_sample", None)
+        if max_verify_examples_per_sample is not None:
+            max_verify_examples_per_sample = max(0, int(max_verify_examples_per_sample))
+            logger.info(f"Limiting nested verify examples to {max_verify_examples_per_sample} per augmented task")
+
+        max_hard_negative_samples = cfg_get(cfg, "max_hard_negative_samples", None)
+        if max_hard_negative_samples is not None:
+            max_hard_negative_samples = max(0, int(max_hard_negative_samples))
+            if len(hard_negatives_list) > max_hard_negative_samples:
+                logger.info(
+                    f"Subsampling hard negatives: {len(hard_negatives_list)} -> {max_hard_negative_samples}"
+                )
+                import random
+                rng = random.Random(cfg.seed)
+                hard_negatives_list = rng.sample(hard_negatives_list, max_hard_negative_samples)
 
         # Regenerate linearized for all augmented samples
         for s in augmented:
@@ -893,12 +1057,20 @@ def main():
                 merged.append(new_s)
                 replaced += 1
 
-                # Flatten verify examples as separate training samples
-                for vex in aug.get("verify_examples", []):
+                # Flatten verify examples as separate training samples.
+                verify_examples = list(aug.get("verify_examples", []) or [])
+                if max_verify_examples_per_sample is not None:
+                    verify_examples = verify_examples[:max_verify_examples_per_sample]
+
+                for vex in verify_examples:
+                    verify_input = vex.get("verify_input", "")
+                    verify_target = vex.get("verify_target", "")
+                    if not verify_input or not verify_target:
+                        continue
                     verify_s = dict(new_s)
                     verify_s["task_type"] = f"verify_{task_type}"
-                    verify_s["verify_input"] = vex["verify_input"]
-                    verify_s["verify_target"] = vex["verify_target"]
+                    verify_s["verify_input"] = verify_input
+                    verify_s["verify_target"] = verify_target
                     verify_s["is_verify_sample"] = True
                     merged.append(verify_s)
             else:
@@ -931,7 +1103,18 @@ def main():
         dataset["train"] = Dataset.from_list(merged)
         n_predict = sum(1 for s in merged if not s.get("is_verify_sample"))
         n_verify = sum(1 for s in merged if s.get("is_verify_sample"))
-        logger.info(f"Final train set: {len(merged)} ({n_predict} predict + {n_verify} verify, {replaced} augmented)")
+        verify_ratio = n_verify / max(n_predict, 1)
+        logger.info(
+            f"Final train set: {len(merged)} "
+            f"({n_predict} predict + {n_verify} verify, {replaced} augmented, "
+            f"verify/predict={verify_ratio:.2f})"
+        )
+        if verify_ratio > 4.0:
+            logger.warning(
+                "Verification samples dominate training (verify/predict=%.2f). "
+                "Consider setting max_verify_examples_per_sample or max_hard_negative_samples.",
+                verify_ratio,
+            )
 
     # Tokenize
     logger.info("Tokenizing datasets")
@@ -1103,6 +1286,8 @@ def main():
                 contrastive_margin=cfg.contrastive_margin,
                 contrastive_temperature=cfg.contrastive_temperature,
                 contrastive_sample_interval=cfg.contrastive_sample_interval,
+                ddp_static_loss=bool(cfg_get(cfg, "ddp_static_loss", True)),
+                disable_expl_loss=bool(cfg_get(cfg, "disable_expl_loss", False)),
                 ner_alpha=getattr(cfg, 'ner_alpha', 0.85),
                 ner_beta=getattr(cfg, 'ner_beta', 0.10),
                 ner_gamma=getattr(cfg, 'ner_gamma', 0.05),
@@ -1187,6 +1372,7 @@ def main():
             alpha=cfg.alpha,
             beta=cfg.beta,
             gamma=cfg.gamma,
+            verify_weight=cfg_get(cfg, "verify_weight", 0.1),
             model=model,
             args=training_args,
             train_dataset=tokenized["train"],
@@ -1197,6 +1383,10 @@ def main():
         )
 
     # Train
+    loss_log_path = os.path.join(cfg.output_dir, "loss.log")
+    trainer.add_callback(LossLogCallback(loss_log_path))
+    trainer.add_callback(ProgressLogCallback())
+    logger.info(f"Training loss log: {loss_log_path}")
     logger.info("Starting training")
     trainer.train()
 
