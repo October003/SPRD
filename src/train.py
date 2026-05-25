@@ -15,10 +15,18 @@ from transformers import (
 from peft import LoraConfig, get_peft_model, TaskType
 
 from config import Config
-from data_loader import load_dataset, load_augmented, linearize_sample, linearize_entities, linearize_relations
+from data_loader import (
+    load_dataset,
+    load_augmented,
+    linearize_sample,
+    linearize_entities,
+    linearize_relations,
+    filter_entities_to_restricted_schema,
+    filter_relations_to_restricted_schema,
+)
 from model_utils import UIEDataCollator, UIETrainer, CausalLMDataCollator, CausalLMTrainer, ContrastiveTrainer, CODITrainer, SPRDTrainer
-from metrics import build_compute_metrics
-from schema import load_schema
+from metrics import build_compute_metrics, parse_model_output
+from schema import load_schema, is_locatable
 from utils import setup_logging
 
 logger = logging.getLogger(__name__)
@@ -61,6 +69,136 @@ def _normalize_text(text: str) -> str:
     return re.sub(r'\s+', ' ', text.strip().lower())
 
 
+def filter_re_candidate_entities(entities, text: str):
+    return filter_entities_to_restricted_schema(entities or [], text=text)
+
+
+def _is_supported_entity(item: Dict) -> bool:
+    label = str(item.get("label", "")).strip().upper()
+    return bool(item.get("text")) and label in {"BM", "CROP", "GENE", "TRT"}
+
+
+def _is_supported_relation(item: Dict) -> bool:
+    head_type = str(item.get("head_type", "")).strip().upper()
+    rel = str(item.get("label", "")).strip().upper()
+    tail_type = str(item.get("tail_type", "")).strip().upper()
+    return (
+        bool(item.get("head"))
+        and bool(item.get("tail"))
+        and head_type in {"BM", "CROP", "GENE", "TRT"}
+        and tail_type in {"BM", "CROP", "GENE", "TRT"}
+        and rel in {"AFF", "CON", "HAS", "USE", "OCI", "LOI"}
+    )
+
+
+def _has_supported_verify_candidate(verify_input: str) -> bool:
+    candidate = str(verify_input or "")
+    if "[CANDIDATE]" in candidate:
+        candidate = candidate.split("[CANDIDATE]", 1)[1].strip()
+    relations = parse_model_output(candidate, "re")
+    if relations:
+        return all(_is_supported_relation(r) for r in relations)
+    entities = parse_model_output(candidate, "ner")
+    if entities:
+        return all(_is_supported_entity(e) for e in entities)
+    return False
+
+
+def _filter_verify_examples_restricted(verify_examples):
+    filtered = []
+    for vex in verify_examples or []:
+        verify_input = vex.get("verify_input", "")
+        verify_target = vex.get("verify_target", "")
+        if not verify_input or not verify_target:
+            continue
+        if not _has_supported_verify_candidate(verify_input):
+            continue
+        filtered.append(vex)
+    return filtered
+
+
+def build_restricted_target(sample: Dict, task_type: str, pipeline_re: bool = False) -> str:
+    text = sample.get("text", "")
+    if task_type == "ner":
+        entities = filter_entities_to_restricted_schema(sample.get("entities", []), text=text)
+        return linearize_entities(entities)
+    if task_type == "re":
+        entities = filter_entities_to_restricted_schema(sample.get("entities", []), text=text)
+        relations = filter_relations_to_restricted_schema(sample.get("relations", []), entities=entities)
+        return linearize_relations(relations)
+    return linearize_sample(sample, pipeline=pipeline_re)
+
+
+def select_train_subset(rows, limit: Optional[int], seed: int):
+    if limit is None or len(rows) <= limit:
+        return rows
+
+    import random
+
+    rng = random.Random(seed)
+    ner_rows = []
+    re_nonempty_rows = []
+    re_empty_rows = []
+
+    for row in rows:
+        if str(row.get("task_type", "")).strip().lower() == "re":
+            if str(row.get("linearized", "")).strip():
+                re_nonempty_rows.append(row)
+            else:
+                re_empty_rows.append(row)
+        else:
+            ner_rows.append(row)
+
+    for bucket in (ner_rows, re_nonempty_rows, re_empty_rows):
+        rng.shuffle(bucket)
+
+    selected = []
+    remaining = limit
+
+    take_re_nonempty = min(len(re_nonempty_rows), max(1, limit // 4), remaining) if re_nonempty_rows else 0
+    selected.extend(re_nonempty_rows[:take_re_nonempty])
+    remaining -= take_re_nonempty
+
+    take_ner = min(len(ner_rows), max(1, limit // 4), remaining) if ner_rows else 0
+    selected.extend(ner_rows[:take_ner])
+    remaining -= take_ner
+
+    take_re_empty = min(len(re_empty_rows), max(1, limit // 8), remaining) if re_empty_rows else 0
+    selected.extend(re_empty_rows[:take_re_empty])
+    remaining -= take_re_empty
+
+    if remaining > 0:
+        pool = (
+            re_nonempty_rows[take_re_nonempty:]
+            + ner_rows[take_ner:]
+            + re_empty_rows[take_re_empty:]
+        )
+        selected.extend(pool[:remaining])
+
+    rng.shuffle(selected)
+
+    selected_re_nonempty = sum(
+        1 for row in selected
+        if str(row.get("task_type", "")).strip().lower() == "re" and str(row.get("linearized", "")).strip()
+    )
+    selected_re_empty = sum(
+        1 for row in selected
+        if str(row.get("task_type", "")).strip().lower() == "re" and not str(row.get("linearized", "")).strip()
+    )
+    selected_ner = len(selected) - selected_re_nonempty - selected_re_empty
+    logger.info(
+        "Selected train subset: total=%d ner=%d re_nonempty=%d re_empty=%d (from full ner=%d re_nonempty=%d re_empty=%d)",
+        len(selected),
+        selected_ner,
+        selected_re_nonempty,
+        selected_re_empty,
+        len(ner_rows),
+        len(re_nonempty_rows),
+        len(re_empty_rows),
+    )
+    return selected
+
+
 def get_env_rank() -> int:
     """Rank from torchrun/accelerate environment before process group is initialized."""
     return int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0")))
@@ -90,6 +228,21 @@ def cleanup_distributed() -> None:
 def cfg_get(cfg, name: str, default=None):
     """Read config values safely so older Config classes keep working."""
     return getattr(cfg, name, default)
+
+
+def _normalize_eval_strategy(value):
+    if value is None:
+        return "no"
+    if value is False:
+        return "no"
+    text = str(value).strip().lower()
+    if text in {"false", "none", "no", "off"}:
+        return "no"
+    if text in {"steps", "step"}:
+        return "steps"
+    if text in {"epoch", "epochs"}:
+        return "epoch"
+    return text
 
 
 def configure_process_for_distributed() -> Dict[str, int]:
@@ -243,20 +396,18 @@ def format_re_predict_prompt(text: str, entities) -> str:
     return (
         f"predict_re: {text}\n"
         f"Candidates: {entity_block}\n"
-        "Output only relation triples.\n"
-        "Copy head text, head type, tail text, and tail type exactly from Candidates.\n"
-        "If a text span or entity type is not in Candidates, do not output it.\n"
-        "Not every candidate participates in a relation; do not create triples for unrelated candidates.\n"
-        "Every triple must start with [H].\n"
-        "Use only these relation labels: AFF, CON, HAS, USE.\n"
-        "Format: [H] head_text [T] head_type [R] relation_type [O] tail_text [T] tail_type\n"
-        "Wrong: [SiPSY1] gene [R] member_of [Yellow pigmentation trait]\n"
-        "Wrong: [SiPSY1] GENE [R] AFF [O] lutein [T] TRT\n"
-        "Wrong: [H] SiPSY1 [T] GENE [R] AFF [O] Genome-wide association analysis [T] BM\n"
-        "Wrong: [H] SiPSY1 [T] GENE [R] AFF [O] yellow pigmentation of mature foxtail millet kernels [T] QUALITY\n"
-        "Correct: [H] SiPSY1 [T] GENE [R] AFF [O] lutein [T] TRT\n"
-        "Correct: [H] Genome-wide association analysis [T] BM [R] USE [O] lutein [T] TRT\n"
-        "Do not output [M], [G], [C], [HEAD], [RELATION], CONTRIBUTOR, member_of, QUALITY, explanations, or any other format.\n"
+        "Output only relation triples in this format: [H] head_text [T] head_type [R] relation_type [O] tail_text [T] tail_type\n"
+        "Use only candidate text and candidate type exactly as written in Candidates.\n"
+        "Use only these relation labels: AFF, CON, HAS, USE, OCI, LOI.\n"
+        "AFF: one entity affects or is associated with another.\n"
+        "CON: one entity is a component, alias, or linked content of another.\n"
+        "HAS: an entity has a trait, property, or component.\n"
+        "USE: a method or analysis uses a target entity.\n"
+        "OCI: an entity is observed or measured under a condition or context.\n"
+        "LOI: an entity is located on or in a region, interval, chromosome, or locus.\n"
+        "Head and tail must match a plausible relation from the text, not just co-occur.\n"
+        "If no valid relation exists, output nothing.\n"
+        "Do not output explanations or any other tags.\n"
         "Output:"
     )
 
@@ -416,14 +567,9 @@ def tokenize_combined(examples, tokenizer, max_input_len, max_output_len, pipeli
                 predict_inputs.append("")
                 pipeline_labels.append("")
             elif t == "re" and ents:
-                # Pipeline RE: input uses candidate entity list, output only relations
-                predict_inputs.append(format_re_predict_prompt(inp, ents))
-                # Output only relations
-                if rels:
-                    rel_str = " ".join([f"[H] {r['head']} [T] {r['head_type']} [R] {r['label']} [O] {r['tail']} [T] {r['tail_type']}" for r in rels])
-                    pipeline_labels.append(rel_str)
-                else:
-                    pipeline_labels.append(lin)
+                filtered_ents = filter_re_candidate_entities(ents, inp)
+                predict_inputs.append(format_re_predict_prompt(inp, filtered_ents))
+                pipeline_labels.append(lin)
             else:
                 if t == "ner":
                     predict_inputs.append(format_ner_predict_prompt(inp))
@@ -589,12 +735,9 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
                 predict_texts.append("")
                 pipeline_labels.append("")
             elif t == "re" and ents:
-                predict_texts.append(format_re_predict_prompt(inp, ents))
-                if rels:
-                    rel_str = " ".join([f"[H] {r['head']} [T] {r['head_type']} [R] {r['label']} [O] {r['tail']} [T] {r['tail_type']}" for r in rels])
-                    pipeline_labels.append(rel_str)
-                else:
-                    pipeline_labels.append(lin)
+                filtered_ents = filter_re_candidate_entities(ents, inp)
+                predict_texts.append(format_re_predict_prompt(inp, filtered_ents))
+                pipeline_labels.append(lin)
             else:
                 if t == "ner":
                     predict_texts.append(format_ner_predict_prompt(inp))
@@ -714,7 +857,8 @@ def tokenize_causal_combined(examples, tokenizer, max_input_len, max_output_len,
             if iv:
                 codi_student_texts.append("")
             elif t == "re" and pipeline_re and ents:
-                codi_student_texts.append(f"{format_re_predict_prompt(inp, ents)} <bot>{ct_token} <eot>")
+                filtered_ents = filter_re_candidate_entities(ents, inp)
+                codi_student_texts.append(f"{format_re_predict_prompt(inp, filtered_ents)} <bot>{ct_token} <eot>")
             else:
                 base_prompt = format_ner_predict_prompt(inp) if t == "ner" else f"predict_{t}: {inp}"
                 codi_student_texts.append(f"{base_prompt} <bot>{ct_token} <eot>")
@@ -830,14 +974,23 @@ def main():
     logger.info(f"Loading dataset from {cfg.dataset_dir}")
     dataset = load_dataset(cfg.dataset_dir, pipeline_re=cfg.pipeline_re)
 
-    split_limits = {
-        "train": cfg.max_train_samples,
-        "val": cfg.max_eval_samples,
-        "test": cfg.max_test_samples,
-    }
-    for split, limit in split_limits.items():
-        if split in dataset and limit is not None:
-            dataset[split] = dataset[split].select(range(min(limit, len(dataset[split]))))
+    for split in ["train", "val", "test"]:
+        if split not in dataset:
+            continue
+        rows = [dict(s) for s in dataset[split]]
+        for row in rows:
+            task_type = row.get("task_type")
+            if task_type is None:
+                task_type = "re" if row.get("relations") else "ner"
+                row["task_type"] = task_type
+            row["linearized"] = build_restricted_target(row, task_type, pipeline_re=cfg.pipeline_re)
+        if split == "train":
+            rows = select_train_subset(rows, cfg.max_train_samples, cfg.seed)
+        else:
+            limit = cfg.max_eval_samples if split == "val" else cfg.max_test_samples
+            if limit is not None:
+                rows = rows[:min(limit, len(rows))]
+        dataset[split] = dataset[split].from_list(rows)
 
     # Load augmented data if available
     if getattr(cfg, 'sprd_enabled', False) and cfg.augmented_path and not os.path.exists(cfg.augmented_path):
@@ -890,9 +1043,9 @@ def main():
 
         # Regenerate linearized for all augmented samples
         for s in augmented:
-            s["linearized"] = linearize_sample(s, pipeline=cfg.pipeline_re)
-            if "task_type" not in s:
-                s["task_type"] = "ner" if not s.get("relations") else "re"
+            task_type = s.get("task_type") or ("ner" if not s.get("relations") else "re")
+            s["task_type"] = task_type
+            s["linearized"] = build_restricted_target(s, task_type, pipeline_re=cfg.pipeline_re)
 
         # Build lookup by (text, task_type) — each task gets its own augmented evidence
         aug_by_key = {}
@@ -904,7 +1057,7 @@ def main():
         # P2-1: Format matches Module A prompt output (EVIDENCE_SPAN, CONTEXT_TRIGGER, etc.)
         def _simple_evidence_ner(sample):
             parts = []
-            for e in sample.get("entities", []):
+            for e in filter_entities_to_restricted_schema(sample.get("entities", []), text=sample.get("text", "")):
                 parts.append(
                     f"[ENTITY] {e['text']}\n"
                     f"[TYPE] {e['label']}\n"
@@ -917,7 +1070,8 @@ def main():
 
         def _simple_evidence_re(sample):
             parts = []
-            for r in sample.get("relations", []):
+            entities = filter_entities_to_restricted_schema(sample.get("entities", []), text=sample.get("text", ""))
+            for r in filter_relations_to_restricted_schema(sample.get("relations", []), entities=entities):
                 parts.append(
                     f"[HEAD] {r['head']} ([TYPE] {r['head_type']})\n"
                     f"[RELATION] {r['label']}\n"
@@ -1027,6 +1181,23 @@ def main():
                 pos_rel = pos.get("label", "")
                 neg_rel = neg.get("label", "")
 
+                pos_rel_item = {
+                    "head": head,
+                    "head_type": head_type,
+                    "label": pos_rel,
+                    "tail": tail,
+                    "tail_type": tail_type,
+                }
+                neg_rel_item = {
+                    "head": neg.get("head", head),
+                    "head_type": neg.get("head_type", head_type),
+                    "label": neg_rel,
+                    "tail": neg.get("tail", tail),
+                    "tail_type": neg.get("tail_type", tail_type),
+                }
+                if not _is_supported_relation(pos_rel_item) or not _is_supported_relation(neg_rel_item):
+                    continue
+
                 # Skip if pos and neg are the same relation (no contrast)
                 if pos_rel == neg_rel and source == "teacher_conflict":
                     continue
@@ -1037,10 +1208,10 @@ def main():
                 pos_target = f"[SUPPORTED] Yes [EVIDENCE] {head} ... {tail}"
 
                 # Negative input: wrong candidate relation
-                neg_head = neg.get("head", head)
-                neg_head_type = neg.get("head_type", head_type)
-                neg_tail = neg.get("tail", tail)
-                neg_tail_type = neg.get("tail_type", tail_type)
+                neg_head = neg_rel_item["head"]
+                neg_head_type = neg_rel_item["head_type"]
+                neg_tail = neg_rel_item["tail"]
+                neg_tail_type = neg_rel_item["tail_type"]
                 neg_str = f"[H] {neg_head} [T] {neg_head_type} [R] {neg_rel} [O] {neg_tail} [T] {neg_tail_type}"
                 neg_input = f"candidate_verify: {sample['text']} [CANDIDATE] {neg_str}"
                 neg_target = f"[SUPPORTED] No [EVIDENCE] {neg_head} ... {neg_tail} [ERROR_TYPE] wrong_relation"
@@ -1067,18 +1238,14 @@ def main():
             key = (s["text"], task_type)
             new_s = dict(s)
             new_s["task_type"] = task_type
-            new_s["linearized"] = linearize_sample(s, pipeline=cfg.pipeline_re) if task_type == "re" and cfg.pipeline_re else (
-                linearize_entities(s.get("entities", [])) if task_type == "ner" else linearize_relations(s.get("relations", []))
-            )
+            new_s["linearized"] = build_restricted_target(s, task_type, pipeline_re=cfg.pipeline_re)
 
             if key in aug_by_key:
                 aug = aug_by_key[key]
-                # Module C: purified evidence is the primary training target for explain task
-                purified_evidence = aug.get("purified_evidence", "")
-                fwd = purified_evidence if purified_evidence else aug.get("forward_reasoning", "")
-                new_s["forward_reasoning"] = fwd
+                # Module C: use restricted gold-schema evidence to keep auxiliary supervision aligned
+                new_s["forward_reasoning"] = _simple_evidence_ner(s) if task_type == "ner" else _simple_evidence_re(s)
                 # Module B: flatten verify examples into separate training instances
-                new_s["verify_examples"] = aug.get("verify_examples", [])
+                new_s["verify_examples"] = _filter_verify_examples_restricted(aug.get("verify_examples", []))
                 new_s["verification_consistent"] = aug.get("verification_consistent", True)
                 # Module D: contrastive candidates from teacher conflicts
                 # Convert to candidate-level contrastive pairs (QCRD migration)
@@ -1097,7 +1264,7 @@ def main():
                 replaced += 1
 
                 # Flatten verify examples as separate training samples.
-                verify_examples = list(aug.get("verify_examples", []) or [])
+                verify_examples = _filter_verify_examples_restricted(list(aug.get("verify_examples", []) or []))
                 if max_verify_examples_per_sample is not None:
                     verify_examples = verify_examples[:max_verify_examples_per_sample]
 
@@ -1129,6 +1296,8 @@ def main():
             verify_target = neg.get("verify_target", "")
             if not verify_input or not verify_target:
                 continue  # Skip malformed hard negatives
+            if not _has_supported_verify_candidate(verify_input):
+                continue
             verify_s = {
                 "text": neg["text"],
                 "task_type": f"verify_{task_type}",
@@ -1255,6 +1424,9 @@ def main():
     sample_task = "mixed"  # Always use mixed mode since we have both NER and RE samples
 
     # Training arguments
+    eval_strategy = _normalize_eval_strategy(cfg.eval_strategy)
+    load_best_model = eval_strategy != "no"
+
     if is_causal:
         # Multi-GPU CausalLM training. Trainer/Accelerate will initialize DDP/DeepSpeed.
         ds_config = resolve_deepspeed_config(cfg)
@@ -1287,12 +1459,12 @@ def main():
             optim=cfg_get(cfg, "optim", "adamw_torch"),
             lr_scheduler_type=cfg_get(cfg, "lr_scheduler_type", "cosine"),
             torch_compile=bool(cfg_get(cfg, "torch_compile", False)),
-            eval_strategy=cfg.eval_strategy,
+            eval_strategy=eval_strategy,
             eval_steps=cfg.eval_steps,
             save_strategy="steps",
             save_steps=cfg.save_steps,
             save_total_limit=cfg.save_total_limit,
-            load_best_model_at_end=cfg.eval_strategy != "no",
+            load_best_model_at_end=load_best_model,
             metric_for_best_model="eval_avg_f1",
             greater_is_better=True,
             logging_dir=os.path.join(cfg.output_dir, "logs"),
@@ -1329,12 +1501,12 @@ def main():
             max_grad_norm=float(cfg_get(cfg, "max_grad_norm", 1.0)),
             optim=cfg_get(cfg, "optim", "adamw_torch"),
             lr_scheduler_type=cfg_get(cfg, "lr_scheduler_type", "cosine"),
-            eval_strategy=cfg.eval_strategy,
+            eval_strategy=eval_strategy,
             eval_steps=cfg.eval_steps,
             save_strategy="steps",
             save_steps=cfg.save_steps,
             save_total_limit=cfg.save_total_limit,
-            load_best_model_at_end=cfg.eval_strategy != "no",
+            load_best_model_at_end=load_best_model,
             metric_for_best_model="eval_avg_f1",
             greater_is_better=True,
             predict_with_generate=True,

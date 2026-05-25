@@ -4,6 +4,7 @@ import re
 from typing import List, Dict, Any, Optional, Iterable
 
 from datasets import Dataset, DatasetDict
+from schema import is_locatable
 
 
 def _ensure_list(value):
@@ -119,6 +120,72 @@ def save_json_or_jsonl(data: List[Dict[str, Any]], path: str):
     else:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+RESTRICTED_ENTITY_LABELS = {"BM", "CROP", "GENE", "TRT"}
+RESTRICTED_RELATION_LABELS = {"AFF", "CON", "HAS", "USE", "OCI", "LOI"}
+
+
+def filter_entities_to_restricted_schema(entities: List[Dict], text: Optional[str] = None) -> List[Dict[str, str]]:
+    filtered = []
+    seen = set()
+    for e in entities or []:
+        ent = {
+            "text": _clean_field(e.get("text", "")),
+            "label": _clean_field(e.get("label", "")).upper(),
+        }
+        if not ent["text"] or ent["label"] not in RESTRICTED_ENTITY_LABELS:
+            continue
+        if text is not None and not is_locatable(ent["text"], text):
+            continue
+        key = (ent["text"].lower(), ent["label"])
+        if key in seen:
+            continue
+        seen.add(key)
+        filtered.append(ent)
+    return filtered
+
+
+def filter_relations_to_restricted_schema(relations: List[Dict], entities: Optional[List[Dict]] = None) -> List[Dict[str, str]]:
+    allowed_entities = None
+    if entities is not None:
+        allowed_entities = {
+            (_clean_field(e.get("text", "")).lower(), _clean_field(e.get("label", "")).upper())
+            for e in entities or []
+            if _clean_field(e.get("text", "")) and _clean_field(e.get("label", ""))
+        }
+
+    filtered = []
+    seen = set()
+    for r in relations or []:
+        item = {
+            "head": _clean_field(r.get("head", "")),
+            "head_type": _clean_field(r.get("head_type", "")).upper(),
+            "label": _clean_field(r.get("label", "")).upper(),
+            "tail": _clean_field(r.get("tail", "")),
+            "tail_type": _clean_field(r.get("tail_type", "")).upper(),
+        }
+        if (
+            not item["head"]
+            or not item["tail"]
+            or item["head_type"] not in RESTRICTED_ENTITY_LABELS
+            or item["tail_type"] not in RESTRICTED_ENTITY_LABELS
+            or item["label"] not in RESTRICTED_RELATION_LABELS
+        ):
+            continue
+        if allowed_entities is not None:
+            if (item["head"].lower(), item["head_type"]) not in allowed_entities:
+                continue
+            if (item["tail"].lower(), item["tail_type"]) not in allowed_entities:
+                continue
+        key = (
+            item["head"].lower(), item["head_type"], item["label"], item["tail"].lower(), item["tail_type"]
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        filtered.append(item)
+    return filtered
 
 
 def linearize_entities(entities: List[Dict]) -> str:

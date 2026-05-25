@@ -1,4 +1,6 @@
 import os
+import re
+import glob
 import json
 import argparse
 import logging
@@ -13,14 +15,16 @@ from data_loader import (
     linearize_entities,
     linearize_relations,
     expand_ie_tasks,
+    filter_entities_to_restricted_schema,
+    filter_relations_to_restricted_schema,
 )
 from metrics import parse_model_output, compute_metrics_mixed
+from schema import is_locatable
 
 logger = logging.getLogger(__name__)
 
 
 def _normalize_text(text: str) -> str:
-    import re
     return re.sub(r"\s+", " ", str(text).strip().lower())
 
 
@@ -152,6 +156,25 @@ def parse_with_offsets(
     return _attach_relation_offsets(parsed, text, entities_for_re)
 
 
+def filter_re_candidate_entities(entities: Optional[List[Dict[str, Any]]], text: str) -> List[Dict[str, Any]]:
+    return filter_entities_to_restricted_schema(entities or [], text=text)
+
+
+def build_restricted_gold(sample: Dict, task_type: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    text = sample.get("text", "")
+    entities = filter_entities_to_restricted_schema(sample.get("entities", []), text=text)
+    relations = filter_relations_to_restricted_schema(sample.get("relations", []), entities=entities)
+    if task_type == "ner":
+        return entities, [], linearize_entities(entities)
+    if task_type == "re":
+        return entities, relations, linearize_relations(relations)
+    return entities, relations, linearize_sample(sample)
+
+
+def sanitize_re_predictions(relations: List[Dict[str, Any]], candidates: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    return filter_relations_to_restricted_schema(relations or [], entities=candidates or [])
+
+
 def format_ner_predict_prompt(text: str) -> str:
     return (
         f"predict_ner: {text}\n"
@@ -189,20 +212,18 @@ def format_re_predict_prompt(text: str, entities) -> str:
     return (
         f"predict_re: {text}\n"
         f"Candidates: {entity_block}\n"
-        "Output only relation triples.\n"
-        "Copy head text, head type, tail text, and tail type exactly from Candidates.\n"
-        "If a text span or entity type is not in Candidates, do not output it.\n"
-        "Not every candidate participates in a relation; do not create triples for unrelated candidates.\n"
-        "Every triple must start with [H].\n"
-        "Use only these relation labels: AFF, CON, HAS, USE.\n"
-        "Format: [H] head_text [T] head_type [R] relation_type [O] tail_text [T] tail_type\n"
-        "Wrong: [SiPSY1] gene [R] member_of [Yellow pigmentation trait]\n"
-        "Wrong: [SiPSY1] GENE [R] AFF [O] lutein [T] TRT\n"
-        "Wrong: [H] SiPSY1 [T] GENE [R] AFF [O] Genome-wide association analysis [T] BM\n"
-        "Wrong: [H] SiPSY1 [T] GENE [R] AFF [O] yellow pigmentation of mature foxtail millet kernels [T] QUALITY\n"
-        "Correct: [H] SiPSY1 [T] GENE [R] AFF [O] lutein [T] TRT\n"
-        "Correct: [H] Genome-wide association analysis [T] BM [R] USE [O] lutein [T] TRT\n"
-        "Do not output [M], [G], [C], [HEAD], [RELATION], CONTRIBUTOR, member_of, QUALITY, explanations, or any other format.\n"
+        "Output only relation triples in this format: [H] head_text [T] head_type [R] relation_type [O] tail_text [T] tail_type\n"
+        "Use only candidate text and candidate type exactly as written in Candidates.\n"
+        "Use only these relation labels: AFF, CON, HAS, USE, OCI, LOI.\n"
+        "AFF: one entity affects or is associated with another.\n"
+        "CON: one entity is a component, alias, or linked content of another.\n"
+        "HAS: an entity has a trait, property, or component.\n"
+        "USE: a method or analysis uses a target entity.\n"
+        "OCI: an entity is observed or measured under a condition or context.\n"
+        "LOI: an entity is located on or in a region, interval, chromosome, or locus.\n"
+        "Head and tail must match a plausible relation from the text, not just co-occur.\n"
+        "If no valid relation exists, output nothing.\n"
+        "Do not output explanations or any other tags.\n"
         "Output:"
     )
 
@@ -514,7 +535,8 @@ def build_entities_for_re(
     pipeline RE evaluation. Set use_gold_entities_for_re=True only for oracle/debug.
     """
     if use_gold_entities_for_re:
-        return [s.get("entities", []) for s in raw_samples], None
+        filtered = [filter_re_candidate_entities(s.get("entities", []), s.get("text", "")) for s in raw_samples]
+        return filtered, None
 
     ner_inputs = [format_ner_predict_prompt(s.get("text", "")) for s in raw_samples]
     ner_preds = generate_texts(
@@ -531,7 +553,10 @@ def build_entities_for_re(
         temperature=temperature,
     )
 
-    pred_entities = [parse_model_output(p, "ner") for p in ner_preds]
+    pred_entities = [
+        filter_re_candidate_entities(parse_model_output(p, "ner"), s.get("text", ""))
+        for p, s in zip(ner_preds, raw_samples)
+    ]
     return pred_entities, ner_preds
 
 
@@ -569,11 +594,74 @@ def build_predict_input(
 
 def build_label(sample: Dict, pipeline_re: bool = False) -> str:
     task = sample.get("task_type", "ner")
-    if task == "ner":
-        return linearize_entities(sample.get("entities", []))
-    if task == "re":
-        return linearize_relations(sample.get("relations", []))
-    return linearize_sample(sample)
+    _, _, label = build_restricted_gold(sample, task)
+    return label
+
+
+def _shard_slice(items: List[Dict], num_shards: int, shard_index: int) -> List[Dict]:
+    if num_shards <= 1:
+        return items
+    if shard_index < 0 or shard_index >= num_shards:
+        raise ValueError(f"shard_index must be in [0, {num_shards}), got {shard_index}")
+    start = len(items) * shard_index // num_shards
+    end = len(items) * (shard_index + 1) // num_shards
+    return items[start:end]
+
+
+def _natural_sort_key(path: str):
+    base = os.path.basename(path)
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", base)]
+
+
+def _write_json(path: str, payload: Dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def aggregate_saved_predictions(
+    shards_dir: str,
+    predictions_pattern: str = "*_predictions_*.json",
+) -> Dict[str, Any]:
+    pattern = os.path.join(shards_dir, predictions_pattern)
+    files = sorted(glob.glob(pattern), key=_natural_sort_key)
+    if not files:
+        raise FileNotFoundError(f"No shard prediction files matched: {pattern}")
+
+    merged_rows: List[Dict[str, Any]] = []
+    merged_ner_stage_preds: List[str] = []
+    source_files: List[str] = []
+
+    for file_path in files:
+        with open(file_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+
+        rows = payload.get("predictions") or []
+        source_files.append(os.path.basename(file_path))
+        for row in rows:
+            merged_row = dict(row)
+            merged_row["source_file"] = os.path.basename(file_path)
+            merged_row["source_idx"] = merged_row.get("idx")
+            merged_row["idx"] = len(merged_rows)
+            merged_rows.append(merged_row)
+
+        if "ner_stage_predictions" in payload and payload["ner_stage_predictions"] is not None:
+            merged_ner_stage_preds.extend(payload["ner_stage_predictions"])
+
+    preds = [row.get("prediction", "") for row in merged_rows]
+    labels = [row.get("gold", "") for row in merged_rows]
+    task_types = [row.get("task_type", "ner") for row in merged_rows]
+    results = compute_metrics_mixed(preds, labels, task_types)
+
+    aggregated = {
+        "results": results,
+        "predictions": merged_rows,
+        "num_prediction_files": len(files),
+        "source_files": source_files,
+    }
+    if merged_ner_stage_preds:
+        aggregated["ner_stage_predictions"] = merged_ner_stage_preds
+    return aggregated
 
 
 def evaluate_model(
@@ -600,6 +688,8 @@ def evaluate_model(
     tensor_parallel_size: int = 1,
     lora_path: Optional[str] = None,
     gpu_memory_utilization: float = 0.90,
+    num_shards: int = 1,
+    shard_index: int = 0,
 ) -> Dict[str, float]:
     use_vllm = inference_backend == "vllm"
 
@@ -620,6 +710,16 @@ def evaluate_model(
     if max_samples is not None and max_samples > 0:
         raw_data = raw_data[:max_samples]
         logger.info(f"Limiting raw samples to {len(raw_data)}")
+    if num_shards > 1:
+        full_count = len(raw_data)
+        raw_data = _shard_slice(raw_data, num_shards=num_shards, shard_index=shard_index)
+        logger.info(
+            "Using shard %s/%s: %s raw samples selected from %s",
+            shard_index,
+            num_shards,
+            len(raw_data),
+            full_count,
+        )
     eval_data = build_eval_instances(raw_data, task_type=task_type)
     logger.info(f"Expanded {len(raw_data)} raw samples -> {len(eval_data)} eval instances")
 
@@ -647,7 +747,10 @@ def evaluate_model(
                 chat_template=True,
                 temperature=0.0 if not do_sample else temperature,
             )
-            predicted_entities_by_raw_idx = [parse_model_output(p, "ner") for p in ner_stage_preds]
+            predicted_entities_by_raw_idx = [
+                filter_re_candidate_entities(parse_model_output(p, "ner"), s.get("text", ""))
+                for p, s in zip(ner_stage_preds, raw_data)
+            ]
         else:
             predicted_entities_by_raw_idx, ner_stage_preds = build_entities_for_re(
                 raw_samples=raw_data,
@@ -686,7 +789,7 @@ def evaluate_model(
 
     if use_vllm:
         logger.info("Using vLLM backend for generation")
-        preds = generate_texts_vllm(
+        preds_raw = generate_texts_vllm(
             model_path=model_path,
             inputs=inputs,
             max_input_length=max_input_length,
@@ -701,7 +804,7 @@ def evaluate_model(
             temperature=0.0 if not do_sample else temperature,
         )
     else:
-        preds = generate_texts(
+        preds_raw = generate_texts(
             model=model,
             tokenizer=tokenizer,
             inputs=inputs,
@@ -715,18 +818,40 @@ def evaluate_model(
             temperature=temperature,
         )
 
+    preds: List[str] = []
+    pred_structs: List[Optional[List[Dict[str, Any]]]] = []
+    for sample, pred in zip(eval_data, preds_raw):
+        task = sample.get("task_type", "ner")
+        if task == "re":
+            candidates = text_to_pred_entities.get(_normalize_text(sample.get("text", "")), []) if pipeline_re else []
+            parsed = sanitize_re_predictions(parse_model_output(pred, "re"), candidates)
+            preds.append(linearize_relations(parsed))
+            pred_structs.append(parsed)
+        else:
+            preds.append(pred)
+            pred_structs.append(None)
+
     results = compute_metrics_mixed(preds, labels, task_types)
     logger.info(f"Results: {results}")
 
     if save_predictions_path:
-        os.makedirs(os.path.dirname(save_predictions_path) or ".", exist_ok=True)
         rows = []
-        for i, (sample, inp, pred, gold, task) in enumerate(zip(eval_data, inputs, preds, labels, task_types)):
+        for i, (sample, inp, pred, gold, task, pred_struct) in enumerate(zip(eval_data, inputs, preds, labels, task_types, pred_structs)):
             text = sample.get("text", "")
+            gold_entities, gold_relations, _ = build_restricted_gold(sample, task)
             ents_for_re = None
             if task == "re" and pipeline_re:
                 ents_for_re = text_to_pred_entities.get(_normalize_text(text), [])
                 ents_for_re = _attach_entity_offsets(ents_for_re, text)
+
+            gold_entities_with_offsets = _attach_entity_offsets(gold_entities, text)
+            gold_relations_with_offsets = _attach_relation_offsets(gold_relations, text, entities_with_offsets=gold_entities_with_offsets)
+            parsed_prediction = pred_struct if task == "re" and pred_struct is not None else parse_model_output(pred, task)
+            parsed_prediction_with_offsets = (
+                _attach_relation_offsets(parsed_prediction, text, entities_with_offsets=ents_for_re)
+                if task == "re"
+                else parse_with_offsets(pred, task, text, entities_for_re=ents_for_re)
+            )
 
             rows.append({
                 "idx": i,
@@ -735,10 +860,10 @@ def evaluate_model(
                 "input": inp,
                 "prediction": pred,
                 "gold": gold,
-                "parsed_prediction": parse_model_output(pred, task),
-                "parsed_prediction_with_offsets": parse_with_offsets(pred, task, text, entities_for_re=ents_for_re),
-                "parsed_gold": parse_model_output(gold, task),
-                "parsed_gold_with_offsets": parse_with_offsets(gold, task, text, entities_for_re=sample.get("entities", [])),
+                "parsed_prediction": parsed_prediction,
+                "parsed_prediction_with_offsets": parsed_prediction_with_offsets,
+                "parsed_gold": gold_entities if task == "ner" else gold_relations,
+                "parsed_gold_with_offsets": gold_entities_with_offsets if task == "ner" else gold_relations_with_offsets,
                 "entities_used_for_re": ents_for_re if task == "re" and pipeline_re else None,
             })
         payload = {
@@ -747,8 +872,7 @@ def evaluate_model(
         }
         if ner_stage_preds is not None:
             payload["ner_stage_predictions"] = ner_stage_preds
-        with open(save_predictions_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        _write_json(save_predictions_path, payload)
         logger.info(f"Predictions saved to {save_predictions_path}")
 
     return results
@@ -764,6 +888,14 @@ def main():
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--output_path", type=str, default=None)
     parser.add_argument("--save_predictions_path", type=str, default=None)
+    parser.add_argument("--num_shards", type=int, default=1,
+                        help="Split raw dataset into N shards and evaluate only the selected shard.")
+    parser.add_argument("--shard_index", type=int, default=0,
+                        help="0-based shard index used with --num_shards.")
+    parser.add_argument("--aggregate_shards_dir", type=str, default=None,
+                        help="Directory containing saved shard prediction JSON files to aggregate.")
+    parser.add_argument("--aggregate_predictions_pattern", type=str, default="*_predictions_*.json",
+                        help="Glob pattern for shard prediction JSON files inside --aggregate_shards_dir.")
 
     parser.add_argument("--pipeline_re", action="store_true",
                         help="Use pipeline mode for RE: input includes entities.")
@@ -796,6 +928,20 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
+    if args.aggregate_shards_dir:
+        aggregated = aggregate_saved_predictions(
+            shards_dir=args.aggregate_shards_dir,
+            predictions_pattern=args.aggregate_predictions_pattern,
+        )
+        logger.info(f"Aggregated results: {aggregated['results']}")
+        if args.save_predictions_path:
+            _write_json(args.save_predictions_path, aggregated)
+            logger.info(f"Aggregated predictions saved to {args.save_predictions_path}")
+        if args.output_path:
+            _write_json(args.output_path, aggregated["results"])
+            logger.info(f"Aggregated results saved to {args.output_path}")
+        return
+
     results = evaluate_model(
         model_path=args.model_path,
         dataset_path=args.dataset_path,
@@ -820,12 +966,12 @@ def main():
         tensor_parallel_size=args.tensor_parallel_size,
         lora_path=args.lora_path,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        num_shards=args.num_shards,
+        shard_index=args.shard_index,
     )
 
     if args.output_path:
-        os.makedirs(os.path.dirname(args.output_path) or ".", exist_ok=True)
-        with open(args.output_path, "w", encoding="utf-8") as f:
-            json.dump(results, f, ensure_ascii=False, indent=2)
+        _write_json(args.output_path, results)
         logger.info(f"Results saved to {args.output_path}")
 
 

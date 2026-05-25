@@ -10,10 +10,10 @@ dataset_dir: dataset
 augmented_path: dataset/train_sprd_augmented.json
 sprd_enabled: true
 pipeline_re: true
-max_input_length: 1024
-max_output_length: 384
-max_verify_examples_per_sample: 2
-max_hard_negative_samples: 1500
+max_input_length: 768
+max_output_length: 256
+max_verify_examples_per_sample: 1
+max_hard_negative_samples: 800
 
 # LoRA
 use_lora: true
@@ -67,16 +67,16 @@ save_on_each_node: false
 # SPRD loss weights
 mode: combined
 ddp_static_loss: true
-disable_expl_loss: true
+disable_expl_loss: false
 ner_alpha: 1.0
-ner_beta: 0.0
-ner_gamma: 0.05
+ner_beta: 0.10
+ner_gamma: 0.03
 re_alpha: 1.0
-re_beta: 0.0
-re_gamma: 0.10
+re_beta: 0.20
+re_gamma: 0.05
 alpha: 1.0
-beta: 0.0
-gamma: 0.1
+beta: 0.2
+gamma: 0.05
 
 # Contrastive
 contrastive_enabled: false
@@ -89,4 +89,4 @@ contrastive_sample_interval: 500
 schema_config_path: configs/schema.yaml
 
 seed: 42
-output_dir: outputs/qwen1.5b_sprd_8gpu_verify_ddpsafe
+output_dir: outputs/qwen1.5b_sprd_evidence_smoke_v1

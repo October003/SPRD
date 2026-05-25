@@ -278,7 +278,11 @@
       "Bash(CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 /data/users/ysj/miniconda3/envs/uie-distill/bin/torchrun *)",
       "Bash(CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 /data/users/ysj/miniconda3/envs/uie-distill/bin/python *)",
       "Bash(CUDA_VISIBLE_DEVICES=1 /data/users/ysj/miniconda3/envs/uie-distill/bin/python *)",
-      "Bash(CUDA_VISIBLE_DEVICES=2 /data/users/ysj/miniconda3/envs/uie-distill/bin/python *)"
+      "Bash(CUDA_VISIBLE_DEVICES=2 /data/users/ysj/miniconda3/envs/uie-distill/bin/python *)",
+      "Bash(CUDA_VISIBLE_DEVICES=0 python *)",
+      "Bash(kill 34034 *)",
+      "Bash(grep -E \"/\\(train|evaluate|utils|helper|prompt|dataset|data|re|ner\\)\\\\.\\(py\\)$\")",
+      "Bash(kill 1464 *)"
     ]
   }
 }
