@@ -1251,6 +1251,9 @@ class SPRDTrainer(CausalLMTrainer):
             if not enabled or input_key not in inputs:
                 continue
 
+            active_mask = self._active_label_mask(inputs[input_key])
+            if active_mask is not None:
+                component_log[f"n_{branch_name}_active_local"] = int(active_mask.sum().item())
             weights = self._branch_weights(task_types, hard_negative_flags, branch_name, device)
             branch_loss, branch_outputs = self._weighted_lm_loss_full_batch(
                 model, inputs[input_key], sample_weights=weights

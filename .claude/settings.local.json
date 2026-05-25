@@ -273,7 +273,12 @@
       "Bash(grep -E --line-buffered \"sprd|train|augmented|jsonl|json$\")",
       "Bash(CUDA_VISIBLE_DEVICES=0 conda run -n uie-distill python /data/users/ysj/Code/SPRD/src/train.py --config /data/users/ysj/Code/SPRD/configs/qwen1.5b_sprd.yaml --output_dir /data/users/ysj/Code/SPRD/outputs/qwen1.5b_sprd_reprompt_smoke --num_epochs 1 --max_train_samples 32 --max_eval_samples 8 --max_test_samples 8 --augmented_path null --contrastive_enabled false --max_verify_examples_per_sample 0 --max_hard_negative_samples 0 --eval_strategy no --save_steps 1000 --logging_steps 5)",
       "Bash(CUDA_VISIBLE_DEVICES=0 conda run -n uie-distill python /data/users/ysj/Code/SPRD/src/train.py --config /data/users/ysj/Code/SPRD/configs/qwen1.5b_sprd.yaml --output_dir /data/users/ysj/Code/SPRD/outputs/qwen1.5b_sprd_reprompt_smoke --num_epochs 1 --max_train_samples 32 --max_eval_samples 8 --max_test_samples 8 --augmented_path null --contrastive_enabled false --max_verify_examples_per_sample 0 --max_hard_negative_samples 0 --save_steps 1000 --logging_steps 5)",
-      "Bash(CUDA_VISIBLE_DEVICES=0 conda run *)"
+      "Bash(CUDA_VISIBLE_DEVICES=0 conda run *)",
+      "Bash(CUDA_VISIBLE_DEVICES=1,2 /data/users/ysj/miniconda3/envs/uie-distill/bin/torchrun *)",
+      "Bash(CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 /data/users/ysj/miniconda3/envs/uie-distill/bin/torchrun *)",
+      "Bash(CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 /data/users/ysj/miniconda3/envs/uie-distill/bin/python *)",
+      "Bash(CUDA_VISIBLE_DEVICES=1 /data/users/ysj/miniconda3/envs/uie-distill/bin/python *)",
+      "Bash(CUDA_VISIBLE_DEVICES=2 /data/users/ysj/miniconda3/envs/uie-distill/bin/python *)"
     ]
   }
 }

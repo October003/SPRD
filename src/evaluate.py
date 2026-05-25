@@ -153,17 +153,56 @@ def parse_with_offsets(
 
 
 def format_ner_predict_prompt(text: str) -> str:
-    return f"predict_ner: {text}\nFormat: [E] entity_text [T] entity_type\nOutput:"
+    return (
+        f"predict_ner: {text}\n"
+        "Output only entities.\n"
+        "Copy each entity text exactly from the input text.\n"
+        "Entity text must match the original characters exactly, including uppercase and lowercase letters.\n"
+        "Do not lowercase, shorten, paraphrase, merge, or repeat entities.\n"
+        "List each entity at most once.\n"
+        "Use only these entity labels: BM, CROP, GENE, TRT.\n"
+        "BM means method or analysis. TRT means trait, content, compound, pigment, or phenotype. CROP means plant material, variety, or sample. GENE means gene or gene full name.\n"
+        "Do not label compounds or traits as BM. Do not label crop material as TRT.\n"
+        "Do not output MESH, GST, ABS, BIS, VAR, QUALITY, or any other label.\n"
+        "Format: [E] entity_text [T] entity_type\n"
+        "Wrong: [E] genome-wide association analysis [T] BM\n"
+        "Wrong: [E] sipsy1 [T] GENE\n"
+        "Wrong: [E] foxtail millet [T] CROP\n"
+        "Wrong: [E] yellow pigmentation [T] TRT\n"
+        "Wrong: [E] lutein [T] BM\n"
+        "Wrong: [E] zeaxanthin [T] BM\n"
+        "Wrong: [E] mature foxtail millet kernels [T] TRT\n"
+        "Wrong: [E] lutein [T] TRT [E] lutein [T] TRT\n"
+        "Correct: [E] Genome-wide association analysis [T] BM\n"
+        "Correct: [E] SiPSY1 [T] GENE\n"
+        "Correct: [E] mature foxtail millet kernels [T] CROP\n"
+        "Correct: [E] yellow pigment content [T] TRT\n"
+        "Correct: [E] lutein [T] TRT\n"
+        "Correct: [E] zeaxanthin [T] TRT\n"
+        "Output:"
+    )
 
 
 
 def format_re_predict_prompt(text: str, entities) -> str:
-    entity_items = [f"{e.get('text', '')} :: {e.get('label', '')}" for e in (entities or [])]
-    entity_block = " ; ".join(entity_items) if entity_items else "None"
+    entity_block = linearize_entities(entities or []) or "None"
     return (
         f"predict_re: {text}\n"
         f"Candidates: {entity_block}\n"
+        "Output only relation triples.\n"
+        "Copy head text, head type, tail text, and tail type exactly from Candidates.\n"
+        "If a text span or entity type is not in Candidates, do not output it.\n"
+        "Not every candidate participates in a relation; do not create triples for unrelated candidates.\n"
+        "Every triple must start with [H].\n"
+        "Use only these relation labels: AFF, CON, HAS, USE.\n"
         "Format: [H] head_text [T] head_type [R] relation_type [O] tail_text [T] tail_type\n"
+        "Wrong: [SiPSY1] gene [R] member_of [Yellow pigmentation trait]\n"
+        "Wrong: [SiPSY1] GENE [R] AFF [O] lutein [T] TRT\n"
+        "Wrong: [H] SiPSY1 [T] GENE [R] AFF [O] Genome-wide association analysis [T] BM\n"
+        "Wrong: [H] SiPSY1 [T] GENE [R] AFF [O] yellow pigmentation of mature foxtail millet kernels [T] QUALITY\n"
+        "Correct: [H] SiPSY1 [T] GENE [R] AFF [O] lutein [T] TRT\n"
+        "Correct: [H] Genome-wide association analysis [T] BM [R] USE [O] lutein [T] TRT\n"
+        "Do not output [M], [G], [C], [HEAD], [RELATION], CONTRIBUTOR, member_of, QUALITY, explanations, or any other format.\n"
         "Output:"
     )
 

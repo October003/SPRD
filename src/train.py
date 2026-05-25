@@ -207,17 +207,56 @@ def get_token_prefix(mode: str, task_type: str) -> Dict[str, str]:
 
 
 def format_ner_predict_prompt(text: str) -> str:
-    return f"predict_ner: {text}\nFormat: [E] entity_text [T] entity_type\nOutput:"
+    return (
+        f"predict_ner: {text}\n"
+        "Output only entities.\n"
+        "Copy each entity text exactly from the input text.\n"
+        "Entity text must match the original characters exactly, including uppercase and lowercase letters.\n"
+        "Do not lowercase, shorten, paraphrase, merge, or repeat entities.\n"
+        "List each entity at most once.\n"
+        "Use only these entity labels: BM, CROP, GENE, TRT.\n"
+        "BM means method or analysis. TRT means trait, content, compound, pigment, or phenotype. CROP means plant material, variety, or sample. GENE means gene or gene full name.\n"
+        "Do not label compounds or traits as BM. Do not label crop material as TRT.\n"
+        "Do not output MESH, GST, ABS, BIS, VAR, QUALITY, or any other label.\n"
+        "Format: [E] entity_text [T] entity_type\n"
+        "Wrong: [E] genome-wide association analysis [T] BM\n"
+        "Wrong: [E] sipsy1 [T] GENE\n"
+        "Wrong: [E] foxtail millet [T] CROP\n"
+        "Wrong: [E] yellow pigmentation [T] TRT\n"
+        "Wrong: [E] lutein [T] BM\n"
+        "Wrong: [E] zeaxanthin [T] BM\n"
+        "Wrong: [E] mature foxtail millet kernels [T] TRT\n"
+        "Wrong: [E] lutein [T] TRT [E] lutein [T] TRT\n"
+        "Correct: [E] Genome-wide association analysis [T] BM\n"
+        "Correct: [E] SiPSY1 [T] GENE\n"
+        "Correct: [E] mature foxtail millet kernels [T] CROP\n"
+        "Correct: [E] yellow pigment content [T] TRT\n"
+        "Correct: [E] lutein [T] TRT\n"
+        "Correct: [E] zeaxanthin [T] TRT\n"
+        "Output:"
+    )
 
 
 
 def format_re_predict_prompt(text: str, entities) -> str:
-    entity_items = [f"{e.get('text', '')} :: {e.get('label', '')}" for e in (entities or [])]
-    entity_block = " ; ".join(entity_items) if entity_items else "None"
+    entity_block = linearize_entities(entities or []) or "None"
     return (
         f"predict_re: {text}\n"
         f"Candidates: {entity_block}\n"
+        "Output only relation triples.\n"
+        "Copy head text, head type, tail text, and tail type exactly from Candidates.\n"
+        "If a text span or entity type is not in Candidates, do not output it.\n"
+        "Not every candidate participates in a relation; do not create triples for unrelated candidates.\n"
+        "Every triple must start with [H].\n"
+        "Use only these relation labels: AFF, CON, HAS, USE.\n"
         "Format: [H] head_text [T] head_type [R] relation_type [O] tail_text [T] tail_type\n"
+        "Wrong: [SiPSY1] gene [R] member_of [Yellow pigmentation trait]\n"
+        "Wrong: [SiPSY1] GENE [R] AFF [O] lutein [T] TRT\n"
+        "Wrong: [H] SiPSY1 [T] GENE [R] AFF [O] Genome-wide association analysis [T] BM\n"
+        "Wrong: [H] SiPSY1 [T] GENE [R] AFF [O] yellow pigmentation of mature foxtail millet kernels [T] QUALITY\n"
+        "Correct: [H] SiPSY1 [T] GENE [R] AFF [O] lutein [T] TRT\n"
+        "Correct: [H] Genome-wide association analysis [T] BM [R] USE [O] lutein [T] TRT\n"
+        "Do not output [M], [G], [C], [HEAD], [RELATION], CONTRIBUTOR, member_of, QUALITY, explanations, or any other format.\n"
         "Output:"
     )
 
@@ -1100,14 +1139,76 @@ def main():
             }
             merged.append(verify_s)
 
+        max_verify_re_ratio = cfg_get(cfg, "max_verify_re_to_predict_ratio", 1.5)
+        if max_verify_re_ratio is not None:
+            max_verify_re_ratio = max(0.0, float(max_verify_re_ratio))
+            predict_re_count = sum(1 for s in merged if s.get("task_type") == "re" and not s.get("is_verify_sample"))
+            verify_re_hard = [i for i, s in enumerate(merged) if s.get("task_type") == "verify_re" and s.get("is_hard_negative")]
+            verify_re_nested = [i for i, s in enumerate(merged) if s.get("task_type") == "verify_re" and not s.get("is_hard_negative")]
+            verify_re_total = len(verify_re_hard) + len(verify_re_nested)
+            allowed_verify_re = int(predict_re_count * max_verify_re_ratio)
+            if verify_re_total > allowed_verify_re:
+                import random
+                rng = random.Random(cfg.seed)
+                keep_hard = verify_re_hard
+                if len(keep_hard) > allowed_verify_re:
+                    keep_hard = rng.sample(verify_re_hard, allowed_verify_re)
+                remaining = max(allowed_verify_re - len(keep_hard), 0)
+                keep_nested = verify_re_nested if len(verify_re_nested) <= remaining else rng.sample(verify_re_nested, remaining)
+                keep_verify_re = set(keep_hard) | set(keep_nested)
+                old_len = len(merged)
+                merged = [
+                    s for i, s in enumerate(merged)
+                    if s.get("task_type") != "verify_re" or i in keep_verify_re
+                ]
+                logger.info(
+                    "Rebalanced verify_re samples: %d -> %d (predict_re=%d, max_ratio=%.2f)",
+                    verify_re_total,
+                    len(keep_verify_re),
+                    predict_re_count,
+                    max_verify_re_ratio,
+                )
+                logger.info("Dropped %d verify_re samples during rebalancing", old_len - len(merged))
+
+        # HuggingFace Dataset.from_list only keeps columns that exist in the inferred
+        # schema. Ensure optional SPRD fields are present on every row so verify/
+        # contrastive columns are not silently dropped when the first rows are plain
+        # predict samples.
+        optional_defaults = {
+            "verify_input": "",
+            "verify_target": "",
+            "is_verify_sample": False,
+            "is_hard_negative": False,
+            "verification_consistent": True,
+            "cl_cand_pos_input": "",
+            "cl_cand_pos_target": "",
+            "cl_cand_neg_input": "",
+            "cl_cand_neg_target": "",
+            "cl_cand_quality": 0.0,
+        }
+        for row in merged:
+            for key, default in optional_defaults.items():
+                row.setdefault(key, default)
+
         dataset["train"] = Dataset.from_list(merged)
         n_predict = sum(1 for s in merged if not s.get("is_verify_sample"))
         n_verify = sum(1 for s in merged if s.get("is_verify_sample"))
         verify_ratio = n_verify / max(n_predict, 1)
+        predict_ner = sum(1 for s in merged if s.get("task_type") == "ner" and not s.get("is_verify_sample"))
+        predict_re = sum(1 for s in merged if s.get("task_type") == "re" and not s.get("is_verify_sample"))
+        verify_ner = sum(1 for s in merged if s.get("task_type") == "verify_ner")
+        verify_re = sum(1 for s in merged if s.get("task_type") == "verify_re")
         logger.info(
             f"Final train set: {len(merged)} "
             f"({n_predict} predict + {n_verify} verify, {replaced} augmented, "
             f"verify/predict={verify_ratio:.2f})"
+        )
+        logger.info(
+            "Task mix: ner=%d re=%d verify_ner=%d verify_re=%d",
+            predict_ner,
+            predict_re,
+            verify_ner,
+            verify_re,
         )
         if verify_ratio > 4.0:
             logger.warning(
