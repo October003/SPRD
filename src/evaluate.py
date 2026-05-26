@@ -19,9 +19,44 @@ from data_loader import (
     filter_relations_to_restricted_schema,
 )
 from metrics import parse_model_output, compute_metrics_mixed
-from schema import is_locatable
+from schema import is_locatable, load_schema, DEFAULT_ENTITY_TYPES, DEFAULT_RELATION_TYPES
 
 logger = logging.getLogger(__name__)
+
+
+def get_active_entity_types(schema: Optional[Dict[str, object]] = None) -> List[str]:
+    values = (schema or {}).get("entity_types") if schema else None
+    labels = values or DEFAULT_ENTITY_TYPES
+    return sorted(str(v).strip().upper() for v in labels if str(v).strip())
+
+
+def get_active_relation_types(schema: Optional[Dict[str, object]] = None) -> List[str]:
+    values = (schema or {}).get("relation_types") if schema else None
+    labels = values or DEFAULT_RELATION_TYPES
+    return sorted(str(v).strip().upper() for v in labels if str(v).strip())
+
+
+def build_entity_prompt_block(schema: Optional[Dict[str, object]] = None) -> str:
+    entity_types = get_active_entity_types(schema)
+    lines = [
+        f"Use only these entity labels: {', '.join(entity_types)}.",
+        "Copy each entity text exactly from the input text.",
+        "Only output spans that literally appear in the input text.",
+        "Do not output schema descriptions, label explanations, generic category names, or examples.",
+        "List each entity at most once.",
+        "Format: [E] entity_text [T] entity_type",
+        "Do not output labels outside this schema.",
+    ]
+    return "\n".join(lines)
+
+
+def build_relation_prompt_block(schema: Optional[Dict[str, object]] = None) -> str:
+    relation_types = get_active_relation_types(schema)
+    lines = [
+        f"Use only these relation labels: {', '.join(relation_types)}.",
+        "Do not output relation descriptions, schema notes, or examples.",
+    ]
+    return "\n".join(lines)
 
 
 def _normalize_text(text: str) -> str:
@@ -172,55 +207,53 @@ def build_restricted_gold(sample: Dict, task_type: str) -> Tuple[List[Dict[str, 
 
 
 def sanitize_re_predictions(relations: List[Dict[str, Any]], candidates: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    if candidates is None:
+        entity_types = set(get_active_entity_types())
+        relation_types = set(get_active_relation_types())
+        filtered = []
+        for rel in relations or []:
+            head = str(rel.get("head", "")).strip()
+            tail = str(rel.get("tail", "")).strip()
+            head_type = str(rel.get("head_type", "")).strip().upper()
+            tail_type = str(rel.get("tail_type", "")).strip().upper()
+            label = str(rel.get("label", "")).strip().upper()
+            if not head or not tail:
+                continue
+            if head_type not in entity_types or tail_type not in entity_types:
+                continue
+            if label not in relation_types:
+                continue
+            filtered.append({
+                "head": head,
+                "head_type": head_type,
+                "label": label,
+                "tail": tail,
+                "tail_type": tail_type,
+            })
+        return filtered
     return filter_relations_to_restricted_schema(relations or [], entities=candidates or [])
 
 
-def format_ner_predict_prompt(text: str) -> str:
+def format_ner_predict_prompt(text: str, schema: Optional[Dict[str, object]] = None) -> str:
+    entity_block = build_entity_prompt_block(schema)
     return (
         f"predict_ner: {text}\n"
         "Output only entities.\n"
-        "Copy each entity text exactly from the input text.\n"
-        "Entity text must match the original characters exactly, including uppercase and lowercase letters.\n"
-        "Do not lowercase, shorten, paraphrase, merge, or repeat entities.\n"
-        "List each entity at most once.\n"
-        "Use only these entity labels: BM, CROP, GENE, TRT.\n"
-        "BM means method or analysis. TRT means trait, content, compound, pigment, or phenotype. CROP means plant material, variety, or sample. GENE means gene or gene full name.\n"
-        "Do not label compounds or traits as BM. Do not label crop material as TRT.\n"
-        "Do not output MESH, GST, ABS, BIS, VAR, QUALITY, or any other label.\n"
-        "Format: [E] entity_text [T] entity_type\n"
-        "Wrong: [E] genome-wide association analysis [T] BM\n"
-        "Wrong: [E] sipsy1 [T] GENE\n"
-        "Wrong: [E] foxtail millet [T] CROP\n"
-        "Wrong: [E] yellow pigmentation [T] TRT\n"
-        "Wrong: [E] lutein [T] BM\n"
-        "Wrong: [E] zeaxanthin [T] BM\n"
-        "Wrong: [E] mature foxtail millet kernels [T] TRT\n"
-        "Wrong: [E] lutein [T] TRT [E] lutein [T] TRT\n"
-        "Correct: [E] Genome-wide association analysis [T] BM\n"
-        "Correct: [E] SiPSY1 [T] GENE\n"
-        "Correct: [E] mature foxtail millet kernels [T] CROP\n"
-        "Correct: [E] yellow pigment content [T] TRT\n"
-        "Correct: [E] lutein [T] TRT\n"
-        "Correct: [E] zeaxanthin [T] TRT\n"
+        f"{entity_block}\n"
         "Output:"
     )
 
 
 
-def format_re_predict_prompt(text: str, entities) -> str:
+def format_re_predict_prompt(text: str, entities, schema: Optional[Dict[str, object]] = None) -> str:
     entity_block = linearize_entities(entities or []) or "None"
+    relation_block = build_relation_prompt_block(schema)
     return (
         f"predict_re: {text}\n"
         f"Candidates: {entity_block}\n"
         "Output only relation triples in this format: [H] head_text [T] head_type [R] relation_type [O] tail_text [T] tail_type\n"
         "Use only candidate text and candidate type exactly as written in Candidates.\n"
-        "Use only these relation labels: AFF, CON, HAS, USE, OCI, LOI.\n"
-        "AFF: one entity affects or is associated with another.\n"
-        "CON: one entity is a component, alias, or linked content of another.\n"
-        "HAS: an entity has a trait, property, or component.\n"
-        "USE: a method or analysis uses a target entity.\n"
-        "OCI: an entity is observed or measured under a condition or context.\n"
-        "LOI: an entity is located on or in a region, interval, chromosome, or locus.\n"
+        f"{relation_block}\n"
         "Head and tail must match a plausible relation from the text, not just co-occur.\n"
         "If no valid relation exists, output nothing.\n"
         "Do not output explanations or any other tags.\n"
@@ -528,6 +561,7 @@ def build_entities_for_re(
     do_sample: bool,
     temperature: float,
     use_gold_entities_for_re: bool = False,
+    schema: Optional[Dict[str, object]] = None,
 ) -> Tuple[List[List[Dict]], Optional[List[str]]]:
     """Return entity lists used as RE input.
 
@@ -538,7 +572,7 @@ def build_entities_for_re(
         filtered = [filter_re_candidate_entities(s.get("entities", []), s.get("text", "")) for s in raw_samples]
         return filtered, None
 
-    ner_inputs = [format_ner_predict_prompt(s.get("text", "")) for s in raw_samples]
+    ner_inputs = [format_ner_predict_prompt(s.get("text", ""), schema=schema) for s in raw_samples]
     ner_preds = generate_texts(
         model=model,
         tokenizer=tokenizer,
@@ -565,7 +599,13 @@ def build_eval_instances(
     task_type: str = "mixed",
 ) -> List[Dict]:
     """Create evaluation instances without using augmentation/rationales."""
-    expanded = expand_ie_tasks(raw_data, pipeline_re=False)
+    expanded: List[Dict] = []
+    for raw_idx, sample in enumerate(raw_data):
+        rows = expand_ie_tasks([sample], pipeline_re=False)
+        for row in rows:
+            item = dict(row)
+            item["_raw_idx"] = raw_idx
+            expanded.append(item)
 
     if task_type == "mixed":
         return expanded
@@ -578,16 +618,17 @@ def build_predict_input(
     sample: Dict,
     pipeline_re: bool,
     re_entities: Optional[List[Dict]] = None,
+    schema: Optional[Dict[str, object]] = None,
 ) -> str:
     """Build rationale-free inference input."""
     text = sample.get("text", "")
     task = sample.get("task_type", "ner")
 
     if task == "re" and pipeline_re:
-        return format_re_predict_prompt(text, re_entities or [])
+        return format_re_predict_prompt(text, re_entities or [], schema=schema)
 
     if task == "ner":
-        return format_ner_predict_prompt(text)
+        return format_ner_predict_prompt(text, schema=schema)
 
     return f"predict_{task}: {text}"
 
@@ -692,6 +733,7 @@ def evaluate_model(
     shard_index: int = 0,
 ) -> Dict[str, float]:
     use_vllm = inference_backend == "vllm"
+    schema = load_schema()
 
     model = tokenizer = device = None
     if not use_vllm:
@@ -732,7 +774,7 @@ def evaluate_model(
             "gold/oracle" if use_gold_entities_for_re else "NER-predicted",
         )
         if use_vllm and not use_gold_entities_for_re:
-            ner_inputs = [format_ner_predict_prompt(s.get("text", "")) for s in raw_data]
+            ner_inputs = [format_ner_predict_prompt(s.get("text", ""), schema=schema) for s in raw_data]
             ner_stage_preds = generate_texts_vllm(
                 model_path=model_path,
                 inputs=ner_inputs,
@@ -765,6 +807,7 @@ def evaluate_model(
                 do_sample=do_sample,
                 temperature=temperature,
                 use_gold_entities_for_re=use_gold_entities_for_re,
+                schema=schema,
             )
 
     # Map raw text to predicted entities. This avoids depending on expand_ie_tasks internals.
@@ -780,8 +823,12 @@ def evaluate_model(
     for sample in eval_data:
         ents_for_re = None
         if sample.get("task_type") == "re" and pipeline_re:
-            ents_for_re = text_to_pred_entities.get(_normalize_text(sample.get("text", "")), [])
-        inputs.append(build_predict_input(sample, pipeline_re=pipeline_re, re_entities=ents_for_re))
+            raw_idx = int(sample.get("_raw_idx", -1))
+            if predicted_entities_by_raw_idx is not None and 0 <= raw_idx < len(predicted_entities_by_raw_idx):
+                ents_for_re = predicted_entities_by_raw_idx[raw_idx]
+            else:
+                ents_for_re = []
+        inputs.append(build_predict_input(sample, pipeline_re=pipeline_re, re_entities=ents_for_re, schema=schema))
         labels.append(build_label(sample, pipeline_re=pipeline_re))
         task_types.append(sample.get("task_type", "ner"))
 
@@ -823,13 +870,20 @@ def evaluate_model(
     for sample, pred in zip(eval_data, preds_raw):
         task = sample.get("task_type", "ner")
         if task == "re":
-            candidates = text_to_pred_entities.get(_normalize_text(sample.get("text", "")), []) if pipeline_re else []
+            candidates = None
+            if pipeline_re:
+                raw_idx = int(sample.get("_raw_idx", -1))
+                if predicted_entities_by_raw_idx is not None and 0 <= raw_idx < len(predicted_entities_by_raw_idx):
+                    candidates = predicted_entities_by_raw_idx[raw_idx]
+                else:
+                    candidates = []
             parsed = sanitize_re_predictions(parse_model_output(pred, "re"), candidates)
             preds.append(linearize_relations(parsed))
             pred_structs.append(parsed)
         else:
-            preds.append(pred)
-            pred_structs.append(None)
+            parsed = filter_re_candidate_entities(parse_model_output(pred, "ner"), sample.get("text", ""))
+            preds.append(linearize_entities(parsed))
+            pred_structs.append(parsed)
 
     results = compute_metrics_mixed(preds, labels, task_types)
     logger.info(f"Results: {results}")
@@ -841,8 +895,12 @@ def evaluate_model(
             gold_entities, gold_relations, _ = build_restricted_gold(sample, task)
             ents_for_re = None
             if task == "re" and pipeline_re:
-                ents_for_re = text_to_pred_entities.get(_normalize_text(text), [])
-                ents_for_re = _attach_entity_offsets(ents_for_re, text)
+                raw_idx = int(sample.get("_raw_idx", -1))
+                if predicted_entities_by_raw_idx is not None and 0 <= raw_idx < len(predicted_entities_by_raw_idx):
+                    ents_for_re = predicted_entities_by_raw_idx[raw_idx]
+                    ents_for_re = _attach_entity_offsets(ents_for_re, text)
+                else:
+                    ents_for_re = []
 
             gold_entities_with_offsets = _attach_entity_offsets(gold_entities, text)
             gold_relations_with_offsets = _attach_relation_offsets(gold_relations, text, entities_with_offsets=gold_entities_with_offsets)

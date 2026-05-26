@@ -1,11 +1,11 @@
 # SPRD Schema Configuration
-# Frequency-aware schema for low-resource agricultural IE.
+# Frequency-aware schema for low-resource agricultural information extraction.
 #
 # Core design:
-# - Hard constraints: entity type label set, relation type label set, span locatability.
-# - Soft constraints: relation type-pattern priors, triggers, empirical train-set frequency.
+# - Hard constraints: entity type label set, relation type label set, and span locatability.
+# - Soft constraints: relation type-pattern priors, trigger words, and empirical train-set frequency.
 # - Gold annotations must never be removed only because a type combination is rare.
-# - Empirical relation_patterns should be derived from TRAIN split only to avoid dev/test leakage.
+# - Empirical relation_patterns should be derived from the TRAIN split only to avoid dev/test leakage.
 
 schema_policy:
   # Build empirical head_type-relation-tail_type statistics from training data.
@@ -18,17 +18,17 @@ schema_policy:
   # Keep rare observed train combinations as valid long-tail patterns.
   keep_rare_patterns: true
 
-  # Gold labels override schema prior.
+  # Gold labels override schema priors.
   gold_override_schema: true
 
   # Status assignment for empirical patterns.
   # Recommended: a pattern is core if it contributes to the cumulative top 95%
-  # within its relation OR has count >= min_core_count.
+  # within its relation or has count >= min_core_count.
   core_coverage: 0.95
   min_core_count: 5
   min_observed_count: 3
 
-  # Prompt should show only top-K common patterns per relation, not all 180 combinations.
+  # Prompt should show only top-K common patterns per relation, not all combinations.
   prompt_top_k: 10
 
   # Statuses treated as usable positive schema evidence.
@@ -47,38 +47,91 @@ schema_policy:
 
 entity_types:
   CROP:
-    name: 作物
-    desc: 作物物种名称
+    name: crop
+    desc: crop species, plant material, accession, variety, cultivar, sample, kernel, tissue, or population.
+    examples:
+      - foxtail millet
+      - maize
+      - rice
+      - soybean
+      - mature foxtail millet kernels
+      - germplasm accessions
+
   VAR:
-    name: 品种
-    desc: 审定/登记/推广的品种名称
+    name: variety
+    desc: named cultivar, variety, accession, line, germplasm, breeding material, parent, or released variety.
+    examples:
+      - Jinfen 52
+      - Yugu 1
+      - recombinant inbred line
+      - accession PI 123456
+
   TRT:
-    name: 性状
-    desc: 品种关注的农艺/品质/抗性性状
+    name: trait
+    desc: trait, phenotype, content, compound, metabolite, pigment, measurement, resistance, tolerance, quality attribute, or agronomic property.
+    examples:
+      - plant height
+      - grain yield
+      - yellow pigment content
+      - lutein
+      - zeaxanthin
+      - drought tolerance
+
   GST:
-    name: 生育时期
-    desc: 作物生长发育阶段
+    name: growth_stage
+    desc: crop growth or developmental stage, observation stage, sampling stage, or biological period.
+    examples:
+      - seedling stage
+      - heading stage
+      - flowering stage
+      - grain filling stage
+
   GENE:
-    name: 基因
-    desc: 功能基因或候选基因
+    name: gene
+    desc: gene symbol, gene name, allele, transcript, candidate gene, functional gene, or gene-family name.
+    examples:
+      - SiPSY1
+      - Waxy
+      - Rht-B1
+      - ZmCCT
+
   QTL:
-    name: 数量性状位点
-    desc: QTL 位点或区间
+    name: quantitative_trait_locus
+    desc: QTL name, quantitative trait locus, mapped locus, genomic interval, or trait-associated locus.
+    examples:
+      - qPH3.1
+      - qYPC7
+      - qGW5
+
   MRK:
-    name: 分子标记
-    desc: SSR/SNP 等分子标记
+    name: molecular_marker
+    desc: molecular marker, SNP, SSR, InDel, marker haplotype, marker ID, or genotyping marker.
+    examples:
+      - SSR-Xgwm20
+      - SNP_12345
+      - RM190
+      - InDel-7
+
   CHR:
-    name: 染色体
-    desc: 染色体编号或名称
+    name: chromosome
+    desc: chromosome number, chromosome arm, chromosome name, linkage group, or genomic chromosome region.
+    examples:
+      - Chr1
+      - chromosome 3
+      - 7A
+      - LG5
+
   BM:
     name: breeding_or_genetic_analysis_method
     desc: >
-      育种方法、遗传分析方法、群体结构分析方法、关联分析方法、
-      定位分析方法、进化/聚类/系统发育分析方法。
-      包括 hybridization, selection, backcrossing, mutation breeding,
-      GWAS, genome-wide association study, linkage disequilibrium / LD,
-      genetic structure, population structure, clustering, phylogeny,
-      PCA, kinship analysis, haplotype analysis, QTL mapping, association mapping.
+      Breeding method, experimental method, statistical analysis method,
+      genetic analysis method, population structure analysis method, association
+      analysis method, mapping method, evolutionary analysis, clustering method,
+      phylogenetic analysis, or marker-assisted breeding method.
+      This includes hybridization, selection, backcrossing, mutation breeding,
+      GWAS, genome-wide association study, linkage disequilibrium or LD,
+      genetic structure, population structure, clustering, phylogeny, PCA,
+      kinship analysis, haplotype analysis, QTL mapping, and association mapping.
     examples:
       - genome-wide association study
       - GWAS
@@ -97,224 +150,383 @@ entity_types:
       - hybridization
       - backcrossing
       - mutation breeding
+
   CROSS:
-    name: 亲本/杂交组合
-    desc: 杂交亲本或组合名称
+    name: cross_or_parental_combination
+    desc: parental line, cross combination, hybrid combination, or breeding cross.
+    examples:
+      - A x B
+      - parent line
+      - hybrid combination
+
   ABS:
-    name: 非生物胁迫
-    desc: 干旱、盐碱、高温等非生物胁迫条件
+    name: abiotic_stress
+    desc: abiotic stress condition or treatment, such as drought, salinity, heat, cold, nutrient stress, or waterlogging.
+    examples:
+      - drought stress
+      - salt stress
+      - heat stress
+      - low nitrogen stress
+
   BIS:
-    name: 生物胁迫
-    desc: 病害、虫害等生物胁迫条件
+    name: biotic_stress
+    desc: biotic stress, disease, insect pest, pathogen, pest pressure, or biological challenge.
+    examples:
+      - aphid infestation
+      - rust disease
+      - blast disease
+      - borer damage
+
+# Explicit high-priority schema priors. These are not exhaustive.
+# They make common patterns visible to get_schema_status() as core priors.
+# In formal experiments, empirical counts should preferably be derived from the TRAIN split.
+relation_patterns:
+  CON:
+    - head: CROP
+      tail: VAR
+      count: 20
+      status: core
+    - head: GENE
+      tail: GENE
+      count: 10
+      status: core
+    - head: TRT
+      tail: TRT
+      count: 8
+      status: core
+    - head: CROP
+      tail: CROP
+      count: 8
+      status: core
+    - head: VAR
+      tail: VAR
+      count: 8
+      status: core
+
+  USE:
+    - head: BM
+      tail: QTL
+      count: 15
+      status: core
+    - head: BM
+      tail: GENE
+      count: 15
+      status: core
+    - head: BM
+      tail: TRT
+      count: 12
+      status: core
+    - head: BM
+      tail: MRK
+      count: 10
+      status: core
+    - head: VAR
+      tail: BM
+      count: 10
+      status: core
+
+  HAS:
+    - head: VAR
+      tail: TRT
+      count: 30
+      status: core
+    - head: CROP
+      tail: TRT
+      count: 20
+      status: core
+    - head: QTL
+      tail: TRT
+      count: 10
+      status: core
+    - head: VAR
+      tail: GENE
+      count: 10
+      status: core
+    - head: GENE
+      tail: TRT
+      count: 8
+      status: core
+
+  AFF:
+    - head: GENE
+      tail: TRT
+      count: 30
+      status: core
+    - head: ABS
+      tail: TRT
+      count: 20
+      status: core
+    - head: ABS
+      tail: GENE
+      count: 12
+      status: core
+    - head: TRT
+      tail: TRT
+      count: 10
+      status: core
+    - head: QTL
+      tail: TRT
+      count: 10
+      status: core
+
+  OCI:
+    - head: TRT
+      tail: GST
+      count: 20
+      status: core
+    - head: ABS
+      tail: GST
+      count: 10
+      status: core
+    - head: BIS
+      tail: GST
+      count: 8
+      status: core
+    - head: TRT
+      tail: TRT
+      count: 5
+      status: core
+
+  LOI:
+    - head: QTL
+      tail: TRT
+      count: 20
+      status: core
+    - head: QTL
+      tail: CHR
+      count: 15
+      status: core
+    - head: GENE
+      tail: TRT
+      count: 10
+      status: core
+    - head: MRK
+      tail: QTL
+      count: 10
+      status: core
+    - head: MRK
+      tail: TRT
+      count: 8
+      status: core
 
 relation_types:
   CON:
     name: contains
-    desc: 归属、包含、等同、类别或材料来源关系；在 MGBIE 中该关系组合较宽，不能只限定为 VAR/CROSS→CROP。
-    # Domain prior patterns, not exhaustive hard allowed patterns.
+    desc: Belongs-to, contains, synonym, category, component, material-source, or linked-content relation. This relation is intentionally broad and should not be restricted to only VAR/CROSS to CROP.
     allowed_patterns:
       - head: [CROP, VAR, CROSS, GENE, QTL, TRT, BM, ABS, BIS, CHR, MRK]
         tail: [CROP, VAR, CROSS, GENE, QTL, TRT, BM, ABS, BIS, CHR, MRK]
     core_examples:
       - pattern: CROP-CON-VAR
-        note: 作物与品种/材料归属或包含关系，高频核心模式
+        note: A crop contains, includes, or is represented by a variety or plant material.
       - pattern: GENE-CON-GENE
-        note: 基因别名、亚型、成员或包含关系
+        note: Gene alias, subtype, family member, or gene containment relation.
       - pattern: TRT-CON-TRT
-        note: 性状上下位或等同关系
+        note: Trait hierarchy, synonym, component, or equivalence relation.
       - pattern: CROP-CON-CROP
-        note: 作物类别/种属关系
+        note: Crop category, species, or taxonomic relation.
       - pattern: VAR-CON-VAR
-        note: 品种、材料或别名关系
+        note: Variety, accession, material, or alias relation.
     triggers:
-      - "属于"
-      - "包含"
-      - "包括"
-      - "为"
-      - "是"
-      - "品种"
-      - "作物"
-      - "类型"
-      - "材料"
-      - "belongs to"
-      - "contains"
-      - "includes"
-      - "is a"
-      - "cultivar of"
-      - "variety of"
+      - belongs to
+      - contains
+      - include
+      - includes
+      - included
+      - consisting of
+      - composed of
+      - is a
+      - are
+      - cultivar of
+      - variety of
+      - accession of
+      - material
+      - component
+      - content
 
   USE:
     name: uses
-    desc: 使用、采用、利用某方法、材料、基因、标记、QTL、性状或资源的关系；数据中 BM 作为 head 很常见。
+    desc: Uses, adopts, applies, utilizes, develops by, selects through, or relies on a method, material, gene, marker, QTL, trait, or resource. BM is frequently used as the head entity in this relation.
     allowed_patterns:
       - head: [BM, VAR, CROP, CROSS, GENE, MRK, QTL, TRT, CHR, BIS]
         tail: [BM, QTL, GENE, TRT, MRK, VAR, CROSS, CROP, ABS, CHR, GST]
     core_examples:
       - pattern: BM-USE-QTL
-        note: 育种/分析方法使用 QTL 信息
+        note: A breeding or analysis method uses QTL information.
       - pattern: BM-USE-GENE
-        note: 方法使用或利用基因
+        note: A method uses or targets a gene.
       - pattern: BM-USE-TRT
-        note: 方法围绕性状选择或利用
+        note: A method is applied to trait selection, analysis, or evaluation.
       - pattern: BM-USE-MRK
-        note: 标记辅助选择等方法使用分子标记
+        note: Marker-assisted selection or related methods use molecular markers.
       - pattern: VAR-USE-BM
-        note: 品种采用某育种方法
+        note: A variety is developed, selected, or bred using a method.
     triggers:
-      - "采用"
-      - "利用"
-      - "使用"
-      - "通过"
-      - "选育"
-      - "培育"
-      - "杂交"
-      - "诱变"
-      - "筛选"
-      - "辅助选择"
-      - "bred by"
-      - "derived from"
-      - "developed by"
-      - "selected through"
-      - "obtained by"
-      - "used"
-      - "using"
-      - "utilized"
+      - use
+      - uses
+      - used
+      - using
+      - utilize
+      - utilizes
+      - utilized
+      - apply
+      - applies
+      - applied
+      - employ
+      - employs
+      - employed
+      - bred by
+      - derived from
+      - developed by
+      - selected through
+      - obtained by
+      - based on
+      - through
+      - via
 
   HAS:
     name: has
-    desc: 实体具有、携带、表现或关联某性状/基因/胁迫/位点等属性；VAR/CROP→TRT 是核心，但不是唯一合法组合。
+    desc: Has, carries, exhibits, contains, displays, or is characterized by a trait, gene, stress response, locus, or other property. VAR/CROP to TRT is central but not the only valid combination.
     allowed_patterns:
       - head: [VAR, CROP, QTL, GENE, TRT, BM, ABS, CROSS]
         tail: [TRT, GENE, BIS, ABS, VAR, CROP, GST, QTL]
     core_examples:
       - pattern: VAR-HAS-TRT
-        note: 品种具有或表现某性状，高频核心模式
+        note: A variety has or exhibits a trait.
       - pattern: CROP-HAS-TRT
-        note: 作物具有或关注某性状
+        note: A crop has or is evaluated for a trait.
       - pattern: QTL-HAS-TRT
-        note: QTL 对应某性状
+        note: A QTL corresponds to or is associated with a trait.
       - pattern: VAR-HAS-GENE
-        note: 品种携带或包含某基因
+        note: A variety carries or contains a gene.
       - pattern: GENE-HAS-TRT
-        note: 基因具有性状效应或相关性状
+        note: A gene has a trait effect or trait association.
     triggers:
-      - "具有"
-      - "含有"
-      - "携带"
-      - "表现为"
-      - "表现出"
-      - "性状"
-      - "抗"
-      - "高产"
-      - "优质"
-      - "耐"
-      - "exhibits"
-      - "shows"
-      - "possesses"
-      - "contains"
-      - "carries"
-      - "characterized by"
-      - "with"
-      - "displaying"
-      - "resistant to"
+      - has
+      - have
+      - had
+      - contains
+      - carries
+      - carried
+      - exhibits
+      - shows
+      - displays
+      - characterized by
+      - with
+      - possessing
+      - resistant to
+      - tolerant to
+      - content
+      - trait
+      - phenotype
+      - accumulation
+      - level
 
   AFF:
     name: affects
-    desc: 影响、调控、导致、响应、关联或贡献关系；不仅限于胁迫/基因/QTL/标记→性状。
+    desc: Affects, regulates, controls, causes, responds to, is associated with, is correlated with, contributes to, or influences another entity. This relation is not limited to stress/gene/QTL/marker to trait.
     allowed_patterns:
       - head: [GENE, ABS, BIS, TRT, QTL, BM, VAR, MRK, CROP, CHR]
         tail: [TRT, GENE, ABS, CROP, VAR, BIS, GST, QTL, BM, CHR]
     core_examples:
       - pattern: GENE-AFF-TRT
-        note: 基因影响或调控性状，高频核心模式
+        note: A gene affects, controls, or regulates a trait.
       - pattern: ABS-AFF-TRT
-        note: 非生物胁迫影响性状，高频核心模式
+        note: Abiotic stress affects a trait.
       - pattern: ABS-AFF-GENE
-        note: 胁迫影响基因表达或功能
+        note: Stress affects gene expression or gene function.
       - pattern: TRT-AFF-TRT
-        note: 性状间影响或相关
+        note: One trait affects or correlates with another trait.
       - pattern: QTL-AFF-TRT
-        note: QTL 影响或控制性状
+        note: A QTL affects, controls, or is associated with a trait.
     triggers:
-      - "影响"
-      - "调控"
-      - "关联"
-      - "控制"
-      - "导致"
-      - "提高"
-      - "降低"
-      - "响应"
-      - "促进"
-      - "抑制"
-      - "affects"
-      - "regulates"
-      - "controls"
-      - "associated with"
-      - "confers"
-      - "influences"
-      - "contributes to"
-      - "responsible for"
-      - "responds to"
+      - affect
+      - affects
+      - affected
+      - affecting
+      - regulate
+      - regulates
+      - regulated
+      - control
+      - controls
+      - controlled
+      - associated with
+      - association with
+      - correlated with
+      - related to
+      - confers
+      - influence
+      - influences
+      - contributes to
+      - responsible for
+      - responds to
+      - increases
+      - decreases
+      - enhances
+      - reduces
 
   OCI:
     name: occurs_in
-    desc: 发生、测定、观察、表达或出现于某时期/阶段/条件；TRT/ABS/BIS→GST 是核心，但保留真实长尾组合。
+    desc: Occurs in, is observed in, is measured during, is expressed during, appears under, or is detected in a stage, condition, period, material, or context. TRT/ABS/BIS to GST is central, while genuine long-tail combinations are preserved.
     allowed_patterns:
       - head: [TRT, ABS, BIS, GST, VAR, CROSS, QTL]
         tail: [GST, TRT, ABS, VAR, CROP, CROSS]
     core_examples:
       - pattern: TRT-OCI-GST
-        note: 性状在某生育时期发生或测定，高频核心模式
+        note: A trait is observed or measured at a growth stage.
       - pattern: ABS-OCI-GST
-        note: 非生物胁迫发生于某时期
+        note: Abiotic stress occurs or is applied at a stage.
       - pattern: BIS-OCI-GST
-        note: 生物胁迫发生于某时期
+        note: Biotic stress occurs or is observed at a stage.
       - pattern: TRT-OCI-TRT
-        note: 性状/表现发生在另一性状或条件上下文中
+        note: A trait or phenotype occurs in the context of another trait or condition.
     triggers:
-      - "发生于"
-      - "测定于"
-      - "观察于"
-      - "出现在"
-      - "在"
-      - "期间"
-      - "时期"
-      - "阶段"
-      - "observed at"
-      - "measured during"
-      - "at stage"
-      - "during"
-      - "in the period"
+      - observed at
+      - observed in
+      - measured during
+      - measured at
+      - detected during
+      - detected in
+      - expressed during
+      - appears in
+      - occurs in
+      - at stage
+      - during
+      - in the period
+      - under
+      - at
+      - in
 
   LOI:
     name: located_in
-    desc: 定位、映射、连锁、位于、关联到染色体/区间/QTL/性状等；QTL→TRT 是数据高频核心模式，不能被旧 CHR-only schema 过滤。
+    desc: Located in, mapped to, linked to, positioned on, assigned to, or associated with a chromosome, genomic interval, QTL, marker, gene, or trait. QTL to TRT is a frequent core pattern and must not be filtered by a CHR-only schema.
     allowed_patterns:
       - head: [QTL, GENE, MRK, CHR, TRT, BM, ABS, VAR, CROP]
         tail: [TRT, CHR, QTL, MRK, GENE, GST, VAR, BIS, ABS]
     core_examples:
       - pattern: QTL-LOI-TRT
-        note: QTL 定位或关联到性状，高频核心模式
+        note: A QTL is mapped to or associated with a trait.
       - pattern: QTL-LOI-CHR
-        note: QTL 定位于染色体
+        note: A QTL is located on a chromosome.
       - pattern: GENE-LOI-TRT
-        note: 基因定位/关联到性状或性状位点
+        note: A gene is mapped to or associated with a trait or trait locus.
       - pattern: MRK-LOI-QTL
-        note: 分子标记定位/连锁到 QTL
+        note: A molecular marker is linked to or mapped to a QTL.
       - pattern: MRK-LOI-TRT
-        note: 分子标记定位/关联到性状
+        note: A molecular marker is associated with a trait.
     triggers:
-      - "定位于"
-      - "位于"
-      - "映射到"
-      - "连锁"
-      - "关联区间"
-      - "染色体"
-      - "区间"
-      - "located on"
-      - "mapped to"
-      - "linked to"
-      - "on chromosome"
-      - "assigned to"
-      - "positioned on"
-      - "associated locus"
+      - located on
+      - located in
+      - mapped to
+      - linked to
+      - assigned to
+      - positioned on
+      - placed on
+      - associated locus
+      - on chromosome
+      - chromosome
+      - locus
+      - region
+      - interval
+      - marker
+      - QTL

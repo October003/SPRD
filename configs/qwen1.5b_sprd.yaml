@@ -13,7 +13,9 @@ pipeline_re: true
 max_input_length: 768
 max_output_length: 256
 max_verify_examples_per_sample: 1
-max_hard_negative_samples: 800
+max_hard_negative_samples: 400
+max_verify_to_predict_ratio: 1.0
+max_verify_re_to_predict_ratio: 0.5
 
 # LoRA
 use_lora: true
@@ -36,7 +38,7 @@ optim: adamw_torch
 lr_scheduler_type: cosine
 
 # P100 precision
-fp16: false
+fp16: true
 bf16: false
 tf32: false
 gradient_checkpointing: true
@@ -56,8 +58,8 @@ logging_steps: 20
 report_to: none
 
 # Multi-GPU / DeepSpeed
-use_deepspeed: false
-deepspeed_config: null
+use_deepspeed: true
+deepspeed_config: configs/ds_zero2_sprd.json
 ddp_find_unused_parameters: false
 ddp_broadcast_buffers: false
 ddp_bucket_cap_mb: 25
@@ -68,18 +70,18 @@ save_on_each_node: false
 mode: combined
 ddp_static_loss: true
 disable_expl_loss: false
-ner_alpha: 1.0
+ner_alpha: 0.85
 ner_beta: 0.10
-ner_gamma: 0.03
-re_alpha: 1.0
+ner_gamma: 0.05
+re_alpha: 0.60
 re_beta: 0.20
-re_gamma: 0.05
-alpha: 1.0
+re_gamma: 0.10
+alpha: 0.60
 beta: 0.2
-gamma: 0.05
+gamma: 0.10
 
 # Contrastive
-contrastive_enabled: false
+contrastive_enabled: true
 contrastive_lambda: 0.15
 contrastive_margin: 0.5
 contrastive_temperature: 1.5
@@ -89,4 +91,4 @@ contrastive_sample_interval: 500
 schema_config_path: configs/schema.yaml
 
 seed: 42
-output_dir: outputs/qwen1.5b_sprd_evidence_smoke_v1
+output_dir: outputs/qwen1.5b_sprd_train_v1

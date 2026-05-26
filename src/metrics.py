@@ -4,10 +4,69 @@ from typing import Dict, List, Tuple, Any
 
 import numpy as np
 
-from data_loader import parse_entities, parse_relations
+from data_loader import parse_entities, parse_relations, filter_entities_to_restricted_schema, filter_relations_to_restricted_schema
 from utils import compute_span_f1, compute_entity_type_f1, compute_relation_type_f1
 
 logger = logging.getLogger(__name__)
+
+
+ENTITY_LABEL_ALIASES = {
+    "ABIOTIC STRESS": "ABS",
+    "ABIOTIC_STRESS": "ABS",
+    "NON-BIOLOGICAL TREATMENT": "ABS",
+    "ENVIRONMENTAL STRESS": "ABS",
+    "BIOTIC STRESS": "BIS",
+    "BIOLOGICAL PRESSURE": "BIS",
+    "PATHOGEN": "BIS",
+    "PEST": "BIS",
+    "DISEASE": "BIS",
+    "BREEDING": "BM",
+    "EXPERIMENTAL": "BM",
+    "STATISTICAL": "BM",
+    "GENETIC": "BM",
+    "MAPPING": "BM",
+    "ANALYSIS METHOD": "BM",
+    "ANALYSIS_METHOD": "BM",
+    "BREEDING METHOD": "BM",
+    "CHROMOSOME": "CHR",
+    "LINKAGE GROUP": "CHR",
+    "PHYSICAL/GENETIC REGION": "CHR",
+    "LOCUS LOCATION": "CHR",
+    "CROP SPECIES": "CROP",
+    "CROP CATEGORY": "CROP",
+    "CROP SPECIES OR CROP CATEGORY": "CROP",
+    "CROSS COMBINATION": "CROSS",
+    "CROSS_COMBINATION": "CROSS",
+    "PARENT COMBINATION": "CROSS",
+    "PARENTAL COMBINATION": "CROSS",
+    "HYBRID COMBINATION": "CROSS",
+    "GENE SYMBOL": "GENE",
+    "GENE_SYMBOL": "GENE",
+    "GENE FAMILY NAME": "GENE",
+    "GENE_FAMILY_NAME": "GENE",
+    "QUANTITATIVE TRAIT LOCUS": "QTL",
+    "QUANTITATIVE_TRAIT_LOCUS": "QTL",
+    "QTL IDENTIFIER": "QTL",
+    "QTL_IDENTIFIER": "QTL",
+    "MOLECULAR MARKER": "MRK",
+    "MOLECULAR_MARKER": "MRK",
+    "GROWTH STAGE": "GST",
+    "GROWTH_STAGE": "GST",
+    "TRAIT": "TRT",
+    "PHENOTYPE": "TRT",
+    "QUALITY": "TRT",
+    "CULTIVAR": "VAR",
+    "VARIETY": "VAR",
+}
+
+RELATION_LABEL_ALIASES = {}
+
+
+def _normalize_metric_label(label: str, aliases: Dict[str, str]) -> str:
+    text = _normalize_text(label).upper()
+    text = text.split("[", 1)[0].strip()
+    text = re.split(r"\s{2,}", text, 1)[0].strip()
+    return aliases.get(text, text)
 
 
 def _normalize_text(text: str) -> str:
@@ -34,11 +93,12 @@ def _dedupe_entities(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     seen = set()
     result = []
     for e in items:
-        key = (_normalize_text(e.get("text", "")).lower(), e.get("label", ""))
-        if not key[0] or not key[1] or key in seen:
+        label = _normalize_metric_label(e.get("label", ""), ENTITY_LABEL_ALIASES)
+        key = (_normalize_text(e.get("text", "")).lower(), label)
+        if not key[0] or not label or key in seen:
             continue
         seen.add(key)
-        result.append({"text": e.get("text", ""), "label": e.get("label", "")})
+        result.append({"text": e.get("text", ""), "label": label})
     return result
 
 
@@ -46,22 +106,25 @@ def _dedupe_relations(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     seen = set()
     result = []
     for r in items:
+        head_type = _normalize_metric_label(r.get("head_type", ""), ENTITY_LABEL_ALIASES)
+        rel_label = _normalize_metric_label(r.get("label", ""), RELATION_LABEL_ALIASES)
+        tail_type = _normalize_metric_label(r.get("tail_type", ""), ENTITY_LABEL_ALIASES)
         key = (
             _normalize_text(r.get("head", "")).lower(),
-            r.get("head_type", ""),
-            r.get("label", ""),
+            head_type,
+            rel_label,
             _normalize_text(r.get("tail", "")).lower(),
-            r.get("tail_type", ""),
+            tail_type,
         )
-        if not key[0] or not key[2] or not key[3] or key in seen:
+        if not key[0] or not rel_label or not key[3] or key in seen:
             continue
         seen.add(key)
         result.append({
             "head": r.get("head", ""),
-            "head_type": r.get("head_type", ""),
-            "label": r.get("label", ""),
+            "head_type": head_type,
+            "label": rel_label,
             "tail": r.get("tail", ""),
-            "tail_type": r.get("tail_type", ""),
+            "tail_type": tail_type,
         })
     return result
 
@@ -122,13 +185,16 @@ def parse_model_output(text: str, task_type: str):
 
     if task_type == "ner":
         if "[ENTITY]" in text and "[TYPE]" in text and "[E]" not in text:
-            return _parse_schema_evidence_entities(text)
-        return _dedupe_entities(parse_entities(text))
+            parsed = _parse_schema_evidence_entities(text)
+        else:
+            parsed = _dedupe_entities(parse_entities(text))
+        return filter_entities_to_restricted_schema(parsed)
 
-    # RE
     if "[HEAD]" in text and "[RELATION]" in text and "[TAIL]" in text and "[H]" not in text:
-        return _parse_schema_evidence_relations(text)
-    return _dedupe_relations(parse_relations(text))
+        parsed = _parse_schema_evidence_relations(text)
+    else:
+        parsed = _dedupe_relations(parse_relations(text))
+    return filter_relations_to_restricted_schema(parsed)
 
 
 def compute_metrics_ner(preds: List[str], labels: List[str]) -> Dict[str, float]:

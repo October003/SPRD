@@ -8,10 +8,10 @@
     "reduce_bucket_size": 200000000
   },
   "bf16": {
-    "enabled": false
+    "enabled": "auto"
   },
   "fp16": {
-    "enabled": false
+    "enabled": "auto"
   },
   "wall_clock_breakdown": false
 }

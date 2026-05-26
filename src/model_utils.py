@@ -1,6 +1,7 @@
 import copy
 import gc
 import logging
+import math
 import pandas as pd
 import torch
 import torch.distributed as dist
@@ -177,7 +178,7 @@ class CausalLMDataCollator:
         pad = self._pad_token_id()
         return {
             "input_ids": [pad],
-            "attention_mask": [0],
+            "attention_mask": [1],
             "labels": [-100],
         }
 
@@ -356,15 +357,16 @@ class LossLoggingMixin:
                     value = value.detach().float().mean().item()
                 elif hasattr(value, "item"):
                     value = value.item()
-                clean[key] = float(value)
+                value = float(value)
+                if math.isfinite(value):
+                    clean[key] = value
             except Exception:
                 continue
-        if clean:
-            existing = getattr(self, "_last_loss_log", {})
-            if not isinstance(existing, dict):
-                existing = {}
-            existing.update(clean)
-            self._last_loss_log = existing
+        existing = getattr(self, "_last_loss_log", {})
+        if not isinstance(existing, dict):
+            existing = {}
+        existing.update(clean)
+        self._last_loss_log = existing
 
     def log(self, logs, *args, **kwargs):
         extra = getattr(self, "_last_loss_log", None)
@@ -373,8 +375,8 @@ class LossLoggingMixin:
                 logs.setdefault(key, value)
         try:
             return super().log(logs, *args, **kwargs)
-        except TypeError:
-            return super().log(logs)
+        finally:
+            self._last_loss_log = {}
 
 
 
@@ -1205,9 +1207,10 @@ class SPRDTrainer(CausalLMTrainer):
         ).view(shift_labels.size())
 
         token_mask = (shift_labels != -100).float()
+        active = token_mask.sum(dim=1) > 0
         denom = token_mask.sum(dim=1).clamp_min(1.0)
         sample_loss = (token_loss * token_mask).sum(dim=1) / denom
-        active = token_mask.sum(dim=1) > 0
+        sample_loss = torch.where(active, sample_loss, torch.zeros_like(sample_loss))
 
         if sample_weights is None:
             sample_weights = torch.ones_like(sample_loss, dtype=torch.float32)
@@ -1216,8 +1219,9 @@ class SPRDTrainer(CausalLMTrainer):
             sample_weights = sample_weights[: sample_loss.numel()]
 
         weights = sample_weights * active.float()
-        if weights.sum() > 0:
-            loss = (sample_loss * weights).sum() / active.float().sum().clamp_min(1.0)
+        weight_sum = weights.sum()
+        if weight_sum.item() > 0:
+            loss = (sample_loss * weights).sum() / weight_sum
         else:
             # Keep graph connected while contributing exactly zero.
             loss = logits.sum() * 0.0
@@ -1461,6 +1465,7 @@ class SPRDTrainer(CausalLMTrainer):
         return generated
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        self._last_loss_log = {}
         if not self.contrastive_enabled:
             return self._loss_combined(model, inputs, return_outputs)
 

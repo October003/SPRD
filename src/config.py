@@ -241,6 +241,7 @@ class Config:
     max_test_samples: Optional[int] = None
     max_input_length: int = 1536
     max_output_length: int = 512
+    max_verify_to_predict_ratio: Optional[float] = 1.0
 
     # ------------------------------------------------------------------
     # Training

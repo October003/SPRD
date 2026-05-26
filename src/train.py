@@ -3,7 +3,7 @@ import re
 import json
 import inspect
 import logging
-from typing import Dict, Optional
+from typing import Dict, Optional, Iterable, List
 
 import torch
 import torch.distributed as dist
@@ -26,10 +26,45 @@ from data_loader import (
 )
 from model_utils import UIEDataCollator, UIETrainer, CausalLMDataCollator, CausalLMTrainer, ContrastiveTrainer, CODITrainer, SPRDTrainer
 from metrics import build_compute_metrics, parse_model_output
-from schema import load_schema, is_locatable
+from schema import load_schema, is_locatable, DEFAULT_ENTITY_TYPES, DEFAULT_RELATION_TYPES
 from utils import setup_logging
 
 logger = logging.getLogger(__name__)
+
+
+def get_active_entity_types(schema: Optional[Dict[str, object]] = None) -> List[str]:
+    values = (schema or {}).get("entity_types") if schema else None
+    labels = values or DEFAULT_ENTITY_TYPES
+    return sorted(str(v).strip().upper() for v in labels if str(v).strip())
+
+
+def get_active_relation_types(schema: Optional[Dict[str, object]] = None) -> List[str]:
+    values = (schema or {}).get("relation_types") if schema else None
+    labels = values or DEFAULT_RELATION_TYPES
+    return sorted(str(v).strip().upper() for v in labels if str(v).strip())
+
+
+def build_entity_prompt_block(schema: Optional[Dict[str, object]] = None) -> str:
+    entity_types = get_active_entity_types(schema)
+    lines = [
+        f"Use only these entity labels: {', '.join(entity_types)}.",
+        "Copy each entity text exactly from the input text.",
+        "Only output spans that literally appear in the input text.",
+        "Do not output schema descriptions, label explanations, generic category names, or examples.",
+        "List each entity at most once.",
+        "Format: [E] entity_text [T] entity_type",
+        "Do not output labels outside this schema.",
+    ]
+    return "\n".join(lines)
+
+
+def build_relation_prompt_block(schema: Optional[Dict[str, object]] = None) -> str:
+    relation_types = get_active_relation_types(schema)
+    lines = [
+        f"Use only these relation labels: {', '.join(relation_types)}.",
+        "Do not output relation descriptions, schema notes, or examples.",
+    ]
+    return "\n".join(lines)
 
 
 class LossLogCallback(transformers.trainer_callback.TrainerCallback):
@@ -75,19 +110,21 @@ def filter_re_candidate_entities(entities, text: str):
 
 def _is_supported_entity(item: Dict) -> bool:
     label = str(item.get("label", "")).strip().upper()
-    return bool(item.get("text")) and label in {"BM", "CROP", "GENE", "TRT"}
+    return bool(item.get("text")) and label in set(get_active_entity_types())
 
 
 def _is_supported_relation(item: Dict) -> bool:
     head_type = str(item.get("head_type", "")).strip().upper()
     rel = str(item.get("label", "")).strip().upper()
     tail_type = str(item.get("tail_type", "")).strip().upper()
+    entity_types = set(get_active_entity_types())
+    relation_types = set(get_active_relation_types())
     return (
         bool(item.get("head"))
         and bool(item.get("tail"))
-        and head_type in {"BM", "CROP", "GENE", "TRT"}
-        and tail_type in {"BM", "CROP", "GENE", "TRT"}
-        and rel in {"AFF", "CON", "HAS", "USE", "OCI", "LOI"}
+        and head_type in entity_types
+        and tail_type in entity_types
+        and rel in relation_types
     )
 
 
@@ -359,52 +396,26 @@ def get_token_prefix(mode: str, task_type: str) -> Dict[str, str]:
     return prefixes[mode]
 
 
-def format_ner_predict_prompt(text: str) -> str:
+def format_ner_predict_prompt(text: str, schema: Optional[Dict[str, object]] = None) -> str:
+    entity_block = build_entity_prompt_block(schema)
     return (
         f"predict_ner: {text}\n"
         "Output only entities.\n"
-        "Copy each entity text exactly from the input text.\n"
-        "Entity text must match the original characters exactly, including uppercase and lowercase letters.\n"
-        "Do not lowercase, shorten, paraphrase, merge, or repeat entities.\n"
-        "List each entity at most once.\n"
-        "Use only these entity labels: BM, CROP, GENE, TRT.\n"
-        "BM means method or analysis. TRT means trait, content, compound, pigment, or phenotype. CROP means plant material, variety, or sample. GENE means gene or gene full name.\n"
-        "Do not label compounds or traits as BM. Do not label crop material as TRT.\n"
-        "Do not output MESH, GST, ABS, BIS, VAR, QUALITY, or any other label.\n"
-        "Format: [E] entity_text [T] entity_type\n"
-        "Wrong: [E] genome-wide association analysis [T] BM\n"
-        "Wrong: [E] sipsy1 [T] GENE\n"
-        "Wrong: [E] foxtail millet [T] CROP\n"
-        "Wrong: [E] yellow pigmentation [T] TRT\n"
-        "Wrong: [E] lutein [T] BM\n"
-        "Wrong: [E] zeaxanthin [T] BM\n"
-        "Wrong: [E] mature foxtail millet kernels [T] TRT\n"
-        "Wrong: [E] lutein [T] TRT [E] lutein [T] TRT\n"
-        "Correct: [E] Genome-wide association analysis [T] BM\n"
-        "Correct: [E] SiPSY1 [T] GENE\n"
-        "Correct: [E] mature foxtail millet kernels [T] CROP\n"
-        "Correct: [E] yellow pigment content [T] TRT\n"
-        "Correct: [E] lutein [T] TRT\n"
-        "Correct: [E] zeaxanthin [T] TRT\n"
+        f"{entity_block}\n"
         "Output:"
     )
 
 
 
-def format_re_predict_prompt(text: str, entities) -> str:
+def format_re_predict_prompt(text: str, entities, schema: Optional[Dict[str, object]] = None) -> str:
     entity_block = linearize_entities(entities or []) or "None"
+    relation_block = build_relation_prompt_block(schema)
     return (
         f"predict_re: {text}\n"
         f"Candidates: {entity_block}\n"
         "Output only relation triples in this format: [H] head_text [T] head_type [R] relation_type [O] tail_text [T] tail_type\n"
         "Use only candidate text and candidate type exactly as written in Candidates.\n"
-        "Use only these relation labels: AFF, CON, HAS, USE, OCI, LOI.\n"
-        "AFF: one entity affects or is associated with another.\n"
-        "CON: one entity is a component, alias, or linked content of another.\n"
-        "HAS: an entity has a trait, property, or component.\n"
-        "USE: a method or analysis uses a target entity.\n"
-        "OCI: an entity is observed or measured under a condition or context.\n"
-        "LOI: an entity is located on or in a region, interval, chromosome, or locus.\n"
+        f"{relation_block}\n"
         "Head and tail must match a plausible relation from the text, not just co-occur.\n"
         "If no valid relation exists, output nothing.\n"
         "Do not output explanations or any other tags.\n"
@@ -477,23 +488,22 @@ def tokenize_step_by_step(examples, tokenizer, max_input_len, max_output_len):
     inputs = examples["text"]
     linearized = [x if x is not None else "" for x in examples["linearized"]]
     task_types = examples["task_type"]
+    is_verify = _is_verify_batch(task_types, examples, len(inputs))
 
-    # Predict task
-    predict_inputs = [f"predict_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    predict_inputs = ["" if iv else f"predict_{t}: {inp}" for inp, t, iv in zip(inputs, task_types, is_verify)]
     model_inputs = tokenizer(predict_inputs, max_length=max_input_len, truncation=True, padding=False)
 
-    # Explain task
-    explain_inputs = [f"explain_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    explain_inputs = ["" if iv else f"explain_{t}: {inp}" for inp, t, iv in zip(inputs, task_types, is_verify)]
     expl_inputs = tokenizer(explain_inputs, max_length=max_input_len, truncation=True, padding=False)
     model_inputs["expl_input_ids"] = expl_inputs["input_ids"]
     model_inputs["expl_attention_mask"] = expl_inputs["attention_mask"]
 
-    # Labels: linearized output for predict
-    labels = tokenizer(linearized, max_length=max_output_len, truncation=True, padding=False)
+    labels = tokenizer(["" if iv else lin for lin, iv in zip(linearized, is_verify)], max_length=max_output_len, truncation=True, padding=False)
+    labels["input_ids"] = _mask_labels_for_indices(labels["input_ids"], is_verify)
     model_inputs["labels"] = labels["input_ids"]
 
-    # Aux labels: rationale for explain (use forward_reasoning if available, else linearized)
     rationales = _fill_none(examples.get("forward_reasoning"), linearized)
+    rationales = ["" if iv else r for r, iv in zip(rationales, is_verify)]
     aux_labels = tokenizer(rationales, max_length=max_output_len, truncation=True, padding=False)
     aux_labels["input_ids"] = _mask_labels_for_indices(aux_labels["input_ids"], is_verify)
     model_inputs["aux_labels"] = aux_labels["input_ids"]
@@ -507,27 +517,29 @@ def tokenize_revthink(examples, tokenizer, max_input_len, max_output_len):
     inputs = examples["text"]
     linearized = [x if x is not None else "" for x in examples["linearized"]]
     task_types = examples["task_type"]
+    is_verify = _is_verify_batch(task_types, examples, len(inputs))
 
-    # Forward task: text -> reasoning + extraction
-    forward_inputs = [f"forward_{t}: {inp}" for inp, t in zip(inputs, task_types)]
+    forward_inputs = ["" if iv else f"forward_{t}: {inp}" for inp, t, iv in zip(inputs, task_types, is_verify)]
     model_inputs = tokenizer(forward_inputs, max_length=max_input_len, truncation=True, padding=False)
 
     forward_reasoning = _fill_none(examples.get("forward_reasoning"), linearized)
+    forward_reasoning = ["" if iv else fr for fr, iv in zip(forward_reasoning, is_verify)]
     fr_labels = tokenizer(forward_reasoning, max_length=max_output_len, truncation=True, padding=False)
+    fr_labels["input_ids"] = _mask_labels_for_indices(fr_labels["input_ids"], is_verify)
     model_inputs["labels"] = fr_labels["input_ids"]
 
-    # Backward text task: extraction -> text
     backward_texts = _fill_none(examples.get("verification_reasoning", examples.get("backward_text")), [""] * len(inputs))
-    bq_inputs = [f"backward_text_{t}: {lin}" if bt else "" for lin, bt, t in zip(linearized, backward_texts, task_types)]
+    bq_inputs = [f"backward_text_{t}: {lin}" if bt and not iv else "" for lin, bt, t, iv in zip(linearized, backward_texts, task_types, is_verify)]
     bq_enc = tokenizer(bq_inputs, max_length=max_input_len, truncation=True, padding=False)
     model_inputs["bq_input_ids"] = bq_enc["input_ids"]
     model_inputs["bq_attention_mask"] = bq_enc["attention_mask"]
-    bq_labels = tokenizer(backward_texts, max_length=max_output_len, truncation=True, padding=False)
+    bq_texts = ["" if iv else bt for bt, iv in zip(backward_texts, is_verify)]
+    bq_labels = tokenizer(bq_texts, max_length=max_output_len, truncation=True, padding=False)
+    bq_labels["input_ids"] = _mask_labels_for_indices(bq_labels["input_ids"], is_verify)
     model_inputs["bq_labels"] = bq_labels["input_ids"]
 
-    # Backward reasoning task: backward_text -> extraction
     backward_preds = _fill_none(examples.get("verification_pred", examples.get("backward_pred")), [""] * len(inputs))
-    br_inputs = [f"backward_{t}: {bt}" if bt else "" for bt, t in zip(backward_texts, task_types)]
+    br_inputs = [f"backward_{t}: {bt}" if bt and not iv else "" for bt, t, iv in zip(backward_texts, task_types, is_verify)]
     br_enc = tokenizer(br_inputs, max_length=max_input_len, truncation=True, padding=False)
     model_inputs["br_input_ids"] = br_enc["input_ids"]
     model_inputs["br_attention_mask"] = br_enc["attention_mask"]
@@ -659,12 +671,11 @@ def _causal_tokenize_pair(tokenizer, inputs, outputs, max_input_len, max_output_
     For each sample: concatenate [input_ids + output_ids + eos], mask input part in labels with -100.
     Returns dict with input_ids, attention_mask, labels.
     """
-    # Ensure all inputs are strings
     inputs = [str(x) if x is not None else "" for x in inputs]
     outputs = [str(x) if x is not None else "" for x in outputs]
 
-    input_enc = tokenizer(inputs, max_length=max_input_len, truncation=True, padding=False)
-    output_enc = tokenizer(outputs, max_length=max_output_len, truncation=True, padding=False)
+    input_enc = tokenizer(inputs, max_length=max_input_len, truncation=True, padding=False, add_special_tokens=False)
+    output_enc = tokenizer(outputs, max_length=max_output_len, truncation=True, padding=False, add_special_tokens=False)
 
     all_input_ids = []
     all_attention_mask = []
@@ -678,14 +689,11 @@ def _causal_tokenize_pair(tokenizer, inputs, outputs, max_input_len, max_output_
         inp_ids = input_enc["input_ids"][i]
         out_ids = output_enc["input_ids"][i]
 
-        # Append eos to output
         if eos_token_id is not None and (not out_ids or out_ids[-1] != eos_token_id):
             out_ids = out_ids + [eos_token_id]
 
         input_len = len(inp_ids)
         combined_ids = inp_ids + out_ids
-
-        # Labels: -100 for input part, output_ids for output part
         labels = [-100] * input_len + out_ids
 
         all_input_ids.append(combined_ids)
@@ -993,12 +1001,13 @@ def main():
         dataset[split] = dataset[split].from_list(rows)
 
     # Load augmented data if available
-    if getattr(cfg, 'sprd_enabled', False) and cfg.augmented_path and not os.path.exists(cfg.augmented_path):
+    use_augmented = bool(getattr(cfg, 'sprd_enabled', False)) and bool(cfg.augmented_path)
+    if use_augmented and not os.path.exists(cfg.augmented_path):
         raise FileNotFoundError(
             f"SPRD enabled but augmented_path not found: {cfg.augmented_path}. "
             "Run src/augment_sprd.py first to generate augmented training data."
         )
-    if cfg.augmented_path and os.path.exists(cfg.augmented_path):
+    if use_augmented and os.path.exists(cfg.augmented_path):
         logger.info(f"Loading augmented data from {cfg.augmented_path}")
         augmented = load_augmented(cfg.augmented_path)
 
@@ -1225,6 +1234,17 @@ def main():
 
         from datasets import Dataset
 
+        def build_forward_reasoning(sample, aug_sample, task_type: str) -> str:
+            simple = _simple_evidence_ner(sample) if task_type == "ner" else _simple_evidence_re(sample)
+            if not aug_sample:
+                return simple
+            evidence = str(
+                aug_sample.get("purified_evidence")
+                or aug_sample.get("forward_reasoning")
+                or ""
+            ).strip()
+            return evidence or simple
+
         original_list = [s for s in dataset["train"]]
         merged = []
         replaced = 0
@@ -1242,8 +1262,7 @@ def main():
 
             if key in aug_by_key:
                 aug = aug_by_key[key]
-                # Module C: use restricted gold-schema evidence to keep auxiliary supervision aligned
-                new_s["forward_reasoning"] = _simple_evidence_ner(s) if task_type == "ner" else _simple_evidence_re(s)
+                new_s["forward_reasoning"] = build_forward_reasoning(s, aug, task_type)
                 # Module B: flatten verify examples into separate training instances
                 new_s["verify_examples"] = _filter_verify_examples_restricted(aug.get("verify_examples", []))
                 new_s["verification_consistent"] = aug.get("verification_consistent", True)
@@ -1278,6 +1297,14 @@ def main():
                     verify_s["verify_input"] = verify_input
                     verify_s["verify_target"] = verify_target
                     verify_s["is_verify_sample"] = True
+                    verify_s["cl_cand_pos_input"] = ""
+                    verify_s["cl_cand_pos_target"] = ""
+                    verify_s["cl_cand_neg_input"] = ""
+                    verify_s["cl_cand_neg_target"] = ""
+                    verify_s["cl_cand_quality"] = 0.0
+                    verify_s["contrastive_candidates"] = []
+                    verify_s["forward_reasoning"] = ""
+                    verify_s["linearized"] = ""
                     merged.append(verify_s)
             else:
                 # No augmented data: generate simple evidence from gold
@@ -1338,6 +1365,35 @@ def main():
                     max_verify_re_ratio,
                 )
                 logger.info("Dropped %d verify_re samples during rebalancing", old_len - len(merged))
+
+        max_verify_ratio = cfg_get(cfg, "max_verify_to_predict_ratio", None)
+        if max_verify_ratio is not None:
+            max_verify_ratio = max(0.0, float(max_verify_ratio))
+            predict_count = sum(1 for s in merged if not s.get("is_verify_sample"))
+            verify_hard = [i for i, s in enumerate(merged) if s.get("is_verify_sample") and s.get("is_hard_negative")]
+            verify_nested = [i for i, s in enumerate(merged) if s.get("is_verify_sample") and not s.get("is_hard_negative")]
+            verify_total = len(verify_hard) + len(verify_nested)
+            allowed_verify_total = int(predict_count * max_verify_ratio)
+            if verify_total > allowed_verify_total:
+                import random
+                rng = random.Random(cfg.seed)
+                keep_hard = verify_hard if len(verify_hard) <= allowed_verify_total else rng.sample(verify_hard, allowed_verify_total)
+                remaining = max(allowed_verify_total - len(keep_hard), 0)
+                keep_nested = verify_nested if len(verify_nested) <= remaining else rng.sample(verify_nested, remaining)
+                keep_verify = set(keep_hard) | set(keep_nested)
+                old_len = len(merged)
+                merged = [
+                    s for i, s in enumerate(merged)
+                    if not s.get("is_verify_sample") or i in keep_verify
+                ]
+                logger.info(
+                    "Rebalanced total verify samples: %d -> %d (predict=%d, max_ratio=%.2f)",
+                    verify_total,
+                    len(keep_verify),
+                    predict_count,
+                    max_verify_ratio,
+                )
+                logger.info("Dropped %d verify samples during total-ratio rebalancing", old_len - len(merged))
 
         # HuggingFace Dataset.from_list only keeps columns that exist in the inferred
         # schema. Ensure optional SPRD fields are present on every row so verify/
@@ -1426,6 +1482,7 @@ def main():
     # Training arguments
     eval_strategy = _normalize_eval_strategy(cfg.eval_strategy)
     load_best_model = eval_strategy != "no"
+    save_strategy = eval_strategy if eval_strategy in {"steps", "epoch"} else "steps"
 
     if is_causal:
         # Multi-GPU CausalLM training. Trainer/Accelerate will initialize DDP/DeepSpeed.
@@ -1461,7 +1518,7 @@ def main():
             torch_compile=bool(cfg_get(cfg, "torch_compile", False)),
             eval_strategy=eval_strategy,
             eval_steps=cfg.eval_steps,
-            save_strategy="steps",
+            save_strategy=save_strategy,
             save_steps=cfg.save_steps,
             save_total_limit=cfg.save_total_limit,
             load_best_model_at_end=load_best_model,
@@ -1503,7 +1560,7 @@ def main():
             lr_scheduler_type=cfg_get(cfg, "lr_scheduler_type", "cosine"),
             eval_strategy=eval_strategy,
             eval_steps=cfg.eval_steps,
-            save_strategy="steps",
+            save_strategy=save_strategy,
             save_steps=cfg.save_steps,
             save_total_limit=cfg.save_total_limit,
             load_best_model_at_end=load_best_model,

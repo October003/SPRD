@@ -80,6 +80,30 @@ DEFAULT_TRIGGERS: Dict[str, List[str]] = {
     "LOI": ["定位于", "位于", "连锁", "关联区间", "染色体", "区间", "标记", "QTL", "LOD"],
 }
 
+DEFAULT_ENTITY_DESCRIPTIONS: Dict[str, str] = {
+    "CROP": "crop species or crop category",
+    "VAR": "cultivar, variety, accession, germplasm, or plant material",
+    "TRT": "trait, phenotype, agronomic property, content, compound, or measurement",
+    "GST": "growth stage or developmental stage",
+    "GENE": "gene symbol, gene name, allele, transcript, or gene-family name",
+    "QTL": "quantitative trait locus or QTL identifier",
+    "MRK": "molecular marker, SNP, SSR, or marker identifier",
+    "CHR": "chromosome, linkage group, physical/genetic region, or locus location",
+    "BM": "breeding, experimental, statistical, genetic, mapping, or analysis method",
+    "CROSS": "cross combination, parent combination, hybrid combination, or pedigree",
+    "ABS": "abiotic stress, environmental stress, or non-biological treatment",
+    "BIS": "biotic stress, disease, pest, pathogen, or biological pressure",
+}
+
+DEFAULT_RELATION_DESCRIPTIONS: Dict[str, str] = {
+    "CON": "contains, belongs-to, category, component, alias, or linked-content relation",
+    "USE": "uses, adopts, utilizes, applies, or is developed by",
+    "HAS": "has, carries, exhibits, contains, or is characterized by",
+    "AFF": "affects, regulates, controls, is associated with, or is correlated with",
+    "OCI": "occurs in, is observed in, is measured under, or is detected during",
+    "LOI": "is located in, mapped to, linked to, positioned near, or associated with a locus",
+}
+
 DEFAULT_SCHEMA_POLICY: Dict[str, Any] = {
     # A pattern is core if count >= min_core_count and it lies in the first
     # core_coverage mass within its relation label.
@@ -113,6 +137,29 @@ def _as_list(value: Any) -> List[str]:
     if isinstance(value, (list, tuple, set)):
         return [_normalize_label(v) for v in value]
     return [_normalize_label(value)]
+
+
+def get_entity_labels(schema: Optional[Dict[str, Any]] = None) -> Set[str]:
+    """Return normalized legal entity labels.
+
+    This helper keeps downstream code schema-driven. It intentionally preserves
+    the module defaults / loaded YAML schema instead of hard-coding a reduced
+    four-label set in data_loader, train, or evaluate.
+    """
+    if schema:
+        values = schema.get("entity_types")
+        if values:
+            return {label for label in _as_list(values) if label}
+    return set(DEFAULT_ENTITY_TYPES)
+
+
+def get_relation_labels(schema: Optional[Dict[str, Any]] = None) -> Set[str]:
+    """Return normalized legal relation labels."""
+    if schema:
+        values = schema.get("relation_types")
+        if values:
+            return {label for label in _as_list(values) if label}
+    return set(DEFAULT_RELATION_TYPES)
 
 
 def _pattern_key(head_type: Any, tail_type: Any) -> Tuple[str, str]:
@@ -365,6 +412,8 @@ def load_schema(config_path: str = None, data: list = None) -> dict:
     schema: Dict[str, Any] = {
         "entity_types": set(DEFAULT_ENTITY_TYPES),
         "relation_types": set(DEFAULT_RELATION_TYPES),
+        "entity_descriptions": dict(DEFAULT_ENTITY_DESCRIPTIONS),
+        "relation_descriptions": dict(DEFAULT_RELATION_DESCRIPTIONS),
         "triggers": {k: list(v) for k, v in DEFAULT_TRIGGERS.items()},
         "schema_policy": policy,
     }
@@ -372,9 +421,9 @@ def load_schema(config_path: str = None, data: list = None) -> dict:
     derived = _derive_from_data(data or [], policy=policy) if data else None
     if derived:
         if derived.get("entity_types"):
-            schema["entity_types"] = set(derived["entity_types"])
+            schema["entity_types"] = set(DEFAULT_ENTITY_TYPES) | set(derived["entity_types"])
         if derived.get("relation_types"):
-            schema["relation_types"] = set(derived["relation_types"])
+            schema["relation_types"] = set(DEFAULT_RELATION_TYPES) | set(derived["relation_types"])
         schema.update({
             "relation_patterns": derived["relation_patterns"],
             "relation_pattern_index": derived["relation_pattern_index"],
@@ -383,13 +432,17 @@ def load_schema(config_path: str = None, data: list = None) -> dict:
     else:
         schema.update(_default_prior_registry(policy))
 
-    # YAML label overrides and descriptions.
     if cfg.get("entity_types"):
         entity_types_cfg = cfg["entity_types"]
         schema["entity_types"] = set(_as_list(entity_types_cfg))
         if isinstance(entity_types_cfg, dict):
             schema["entity_descriptions"] = {
-                _normalize_label(k): (v if isinstance(v, str) else (v or {}).get("description", ""))
+                _normalize_label(k): str(
+                    (v or {}).get("desc")
+                    or (v or {}).get("description")
+                    or (v or {}).get("name")
+                    or v
+                )
                 for k, v in entity_types_cfg.items()
             }
 
@@ -402,6 +455,15 @@ def load_schema(config_path: str = None, data: list = None) -> dict:
     if relation_types_cfg:
         schema["relation_types"] = set(_as_list(relation_types_cfg))
         if isinstance(relation_types_cfg, dict):
+            schema["relation_descriptions"] = {
+                _normalize_label(rel): str(
+                    (rel_def or {}).get("desc")
+                    or (rel_def or {}).get("description")
+                    or (rel_def or {}).get("name")
+                    or rel
+                )
+                for rel, rel_def in relation_types_cfg.items()
+            }
             for rel, rel_def in relation_types_cfg.items():
                 if isinstance(rel_def, dict) and rel_def.get("triggers"):
                     schema["triggers"][_normalize_label(rel)] = [str(t) for t in rel_def.get("triggers", [])]
@@ -414,7 +476,6 @@ def load_schema(config_path: str = None, data: list = None) -> dict:
     if yaml_registry:
         schema.update(yaml_registry)
 
-    # Ensure every relation type has a bucket in the registry.
     for rel in schema["relation_types"]:
         schema.setdefault("relation_patterns", {}).setdefault(rel, {"total": 0, "patterns": []})
         schema.setdefault("relation_constraints", {}).setdefault(rel, [])
