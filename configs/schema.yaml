@@ -1,74 +1,89 @@
-# SPRD Schema Configuration
+# SPRD Schema Configuration v2
 # Frequency-aware schema for low-resource agricultural information extraction.
 #
-# Core design:
-# - Hard constraints: entity type label set, relation type label set, and span locatability.
+# Design notes:
+# - Hard constraints: entity label set, relation label set, and span locatability.
 # - Soft constraints: relation type-pattern priors, trigger words, and empirical train-set frequency.
 # - Gold annotations must never be removed only because a type combination is rare.
-# - Empirical relation_patterns should be derived from the TRAIN split only to avoid dev/test leakage.
+# - Empirical relation-pattern statistics should be derived from TRAIN only.
+# - This v2 schema is intentionally stricter than the previous high-recall schema:
+#   label_only is no longer a positive schema status; it is candidate-only.
 
 schema_policy:
-  # Build empirical head_type-relation-tail_type statistics from training data.
   use_frequency_schema: true
-
-  # Do not treat allowed_patterns below as exhaustive hard constraints.
-  # They are domain priors used for scoring, prompt injection, and negative construction.
   allowed_patterns_are_hard: false
-
-  # Keep rare observed train combinations as valid long-tail patterns.
   keep_rare_patterns: true
-
-  # Gold labels override schema priors.
   gold_override_schema: true
 
-  # Status assignment for empirical patterns.
-  # Recommended: a pattern is core if it contributes to the cumulative top 95%
-  # within its relation or has count >= min_core_count.
+  # Empirical status assignment. These thresholds apply to train-derived counts,
+  # not to domain prior patterns.
   core_coverage: 0.95
   min_core_count: 5
   min_observed_count: 3
-
-  # Prompt should show only top-K common patterns per relation, not all combinations.
   prompt_top_k: 10
 
-  # Statuses treated as usable positive schema evidence.
+  # These statuses may become teacher-positive supervision after purification.
   valid_statuses:
     - core
     - observed
     - rare
     - prior
+
+  # Candidate-only statuses. Do not use as positive teacher supervision unless
+  # verification is strong or gold_override_schema applies.
+  candidate_statuses:
     - label_only
 
-  # Statuses that should not become positive teacher supervision unless gold-overridden.
+  # These statuses should become hard negatives or be dropped unless gold-overridden.
   negative_statuses:
     - unseen
     - invalid_entity
     - invalid_relation
 
+  # Suggested training behavior for downstream code.
+  label_only_positive_weight: 0.0
+  label_only_verify_required: true
+  inconsistent_positive_evidence_weight: 0.0
+  hard_negative_predict_weight: 0.0
+  hard_negative_evidence_weight: 0.0
+  hard_negative_verify_weight: 1.0
+
 entity_types:
   CROP:
     name: crop
-    desc: crop species, plant material, accession, variety, cultivar, sample, kernel, tissue, or population.
+    desc: >
+      Crop species, plant species, taxon, or broad crop group. Use CROP for
+      species-level or crop-category names, not for named accessions, cultivars,
+      breeding lines, or experimental populations.
     examples:
       - foxtail millet
       - maize
       - rice
       - soybean
-      - mature foxtail millet kernels
-      - germplasm accessions
+      - barley
+      - wheat
 
   VAR:
     name: variety
-    desc: named cultivar, variety, accession, line, germplasm, breeding material, parent, or released variety.
+    desc: >
+      Named cultivar, variety, accession, line, germplasm, breeding material,
+      inbred line, recombinant inbred line, parent material, hybrid material,
+      or released variety. Use VAR for accession/sample/material identifiers
+      when they denote plant materials rather than crop species.
     examples:
       - Jinfen 52
       - Yugu 1
       - recombinant inbred line
+      - parental lines
+      - F-1 hybrids
       - accession PI 123456
 
   TRT:
     name: trait
-    desc: trait, phenotype, content, compound, metabolite, pigment, measurement, resistance, tolerance, quality attribute, or agronomic property.
+    desc: >
+      Trait, phenotype, measured index, content, compound, metabolite, pigment,
+      resistance/tolerance phenotype, quality attribute, agronomic property, or
+      biological measurement.
     examples:
       - plant height
       - grain yield
@@ -76,45 +91,62 @@ entity_types:
       - lutein
       - zeaxanthin
       - drought tolerance
+      - powdery mildew resistance
 
   GST:
     name: growth_stage
-    desc: crop growth or developmental stage, observation stage, sampling stage, or biological period.
+    desc: >
+      Crop growth stage, developmental stage, observation stage, sampling stage,
+      or biological period.
     examples:
       - seedling stage
       - heading stage
       - flowering stage
       - grain filling stage
+      - maturity stage
 
   GENE:
     name: gene
-    desc: gene symbol, gene name, allele, transcript, candidate gene, functional gene, or gene-family name.
+    desc: >
+      Gene symbol, gene name, allele, transcript, candidate gene, functional gene,
+      transcription factor name, or gene-family name.
     examples:
       - SiPSY1
       - Waxy
       - Rht-B1
       - ZmCCT
+      - ABI5
+      - ABA Insensitive 5
 
   QTL:
     name: quantitative_trait_locus
-    desc: QTL name, quantitative trait locus, mapped locus, genomic interval, or trait-associated locus.
+    desc: >
+      QTL name, quantitative trait locus, mapped trait locus, trait-associated
+      genomic interval, or locus explicitly described as a QTL.
     examples:
       - qPH3.1
       - qYPC7
       - qGW5
+      - QTL regions
 
   MRK:
     name: molecular_marker
-    desc: molecular marker, SNP, SSR, InDel, marker haplotype, marker ID, or genotyping marker.
+    desc: >
+      Molecular marker, SNP, SSR, InDel, marker haplotype, marker ID, or
+      genotyping marker.
     examples:
       - SSR-Xgwm20
       - SNP_12345
       - RM190
       - InDel-7
+      - SNPs
 
   CHR:
     name: chromosome
-    desc: chromosome number, chromosome arm, chromosome name, linkage group, or genomic chromosome region.
+    desc: >
+      Chromosome number, chromosome arm, chromosome name, linkage group, or
+      genomic region explicitly expressed as a chromosome/linkage-group location.
+      Do not use CHR for QTL names or trait loci.
     examples:
       - Chr1
       - chromosome 3
@@ -124,209 +156,458 @@ entity_types:
   BM:
     name: breeding_or_genetic_analysis_method
     desc: >
-      Breeding method, experimental method, statistical analysis method,
-      genetic analysis method, population structure analysis method, association
-      analysis method, mapping method, evolutionary analysis, clustering method,
-      phylogenetic analysis, or marker-assisted breeding method.
-      This includes hybridization, selection, backcrossing, mutation breeding,
-      GWAS, genome-wide association study, linkage disequilibrium or LD,
-      genetic structure, population structure, clustering, phylogeny, PCA,
-      kinship analysis, haplotype analysis, QTL mapping, and association mapping.
+      Breeding method, genetic mapping method, association analysis method,
+      marker-assisted breeding method, or explicitly named experimental/statistical
+      method used for breeding or genetic analysis. Generic analysis outputs or
+      topics such as LD, clustering, phylogeny, PCA, kinship, genetic structure,
+      or population structure should be BM only when the text clearly presents
+      them as a method/procedure or they are gold-annotated.
     examples:
       - genome-wide association study
       - GWAS
-      - linkage disequilibrium
-      - LD
-      - genetic structure
-      - population structure
-      - clustering
-      - phylogeny
       - QTL mapping
+      - linkage mapping
       - association mapping
-      - PCA
-      - kinship analysis
-      - haplotype analysis
       - marker-assisted selection
       - hybridization
       - backcrossing
       - mutation breeding
+      - PCA
 
   CROSS:
     name: cross_or_parental_combination
-    desc: parental line, cross combination, hybrid combination, or breeding cross.
+    desc: >
+      Explicit cross combination, parental combination, hybrid combination, or
+      breeding cross formula. Use VAR for ordinary parental lines or hybrid
+      materials unless the text gives an explicit cross/combination.
     examples:
       - A x B
-      - parent line
+      - A × B
       - hybrid combination
+      - cross combination
 
   ABS:
     name: abiotic_stress
-    desc: abiotic stress condition or treatment, such as drought, salinity, heat, cold, nutrient stress, or waterlogging.
+    desc: >
+      Abiotic stress condition, environmental treatment, or non-biological
+      challenge such as drought, salinity, heat, cold, nutrient stress, waterlogging,
+      or chemical treatment.
     examples:
       - drought stress
       - salt stress
+      - NaCl
       - heat stress
       - low nitrogen stress
 
   BIS:
     name: biotic_stress
-    desc: biotic stress, disease, insect pest, pathogen, pest pressure, or biological challenge.
+    desc: >
+      Biotic stress, disease, insect pest, pathogen, pest pressure, biological
+      challenge, or disease-causing organism.
     examples:
       - aphid infestation
       - rust disease
       - blast disease
       - borer damage
+      - E. graminis
 
-# Explicit high-priority schema priors. These are not exhaustive.
-# They make common patterns visible to get_schema_status() as core priors.
-# In formal experiments, empirical counts should preferably be derived from the TRAIN split.
-relation_patterns:
+disambiguation_rules:
+  CROP_vs_VAR:
+    - Use CROP for species/taxon/crop-category names.
+    - Use VAR for cultivar, accession, line, population, germplasm, parent, or experimental material.
+  VAR_vs_CROSS:
+    - Use VAR for plant material names or material classes.
+    - Use CROSS only for explicit cross combinations or parental-combination formulas.
+  TRT_vs_ABS:
+    - Use TRT for resistance/tolerance phenotype or measured response.
+    - Use ABS for external abiotic stress condition or treatment.
+  BIS_vs_TRT:
+    - Use BIS for pathogen, pest, disease, or biological challenge.
+    - Use TRT for resistance/susceptibility phenotype against that biotic factor.
+  QTL_vs_CHR:
+    - Use QTL for named/mapped trait locus or QTL interval.
+    - Use CHR for chromosome or linkage group only.
+  BM_vs_TRT:
+    - Use BM for method/procedure/analysis.
+    - Use TRT for measured property, phenotype, content, compound, or index.
+  BM_edge_cases:
+    - LD, genetic structure, population structure, clustering, phylogeny, PCA, and kinship are BM only when explicitly used as methods/procedures or gold-annotated.
+    - Do not mark every analysis topic as BM merely because it appears in an analysis sentence.
+
+# Domain prior patterns are human priors, not empirical train frequencies.
+# Downstream schema.py may use these for prior status, prompt injection, and scoring.
+domain_prior_patterns:
   CON:
     - head: CROP
       tail: VAR
-      count: 20
-      status: core
+      prior_score: 1.0
+      status: prior
+    - head: VAR
+      tail: CROP
+      prior_score: 0.9
+      status: prior
     - head: GENE
       tail: GENE
-      count: 10
-      status: core
+      prior_score: 1.0
+      status: prior
     - head: TRT
       tail: TRT
-      count: 8
-      status: core
+      prior_score: 0.8
+      status: prior
     - head: CROP
       tail: CROP
-      count: 8
-      status: core
+      prior_score: 0.8
+      status: prior
     - head: VAR
       tail: VAR
-      count: 8
-      status: core
+      prior_score: 0.8
+      status: prior
 
   USE:
     - head: BM
       tail: QTL
-      count: 15
-      status: core
+      prior_score: 1.0
+      status: prior
     - head: BM
       tail: GENE
-      count: 15
-      status: core
+      prior_score: 1.0
+      status: prior
     - head: BM
       tail: TRT
-      count: 12
-      status: core
+      prior_score: 0.9
+      status: prior
     - head: BM
       tail: MRK
-      count: 10
-      status: core
+      prior_score: 1.0
+      status: prior
     - head: VAR
       tail: BM
-      count: 10
-      status: core
+      prior_score: 0.9
+      status: prior
+    - head: CROP
+      tail: BM
+      prior_score: 0.7
+      status: prior
 
   HAS:
     - head: VAR
       tail: TRT
-      count: 30
-      status: core
+      prior_score: 1.0
+      status: prior
     - head: CROP
       tail: TRT
-      count: 20
-      status: core
+      prior_score: 1.0
+      status: prior
     - head: QTL
       tail: TRT
-      count: 10
-      status: core
+      prior_score: 0.9
+      status: prior
     - head: VAR
       tail: GENE
-      count: 10
-      status: core
+      prior_score: 0.8
+      status: prior
     - head: GENE
       tail: TRT
-      count: 8
-      status: core
+      prior_score: 0.7
+      status: prior
 
   AFF:
     - head: GENE
       tail: TRT
-      count: 30
-      status: core
+      prior_score: 1.0
+      status: prior
     - head: ABS
       tail: TRT
-      count: 20
-      status: core
+      prior_score: 1.0
+      status: prior
+    - head: BIS
+      tail: TRT
+      prior_score: 1.0
+      status: prior
     - head: ABS
       tail: GENE
-      count: 12
-      status: core
+      prior_score: 0.8
+      status: prior
+    - head: BIS
+      tail: GENE
+      prior_score: 0.8
+      status: prior
     - head: TRT
       tail: TRT
-      count: 10
-      status: core
+      prior_score: 0.7
+      status: prior
     - head: QTL
       tail: TRT
-      count: 10
-      status: core
+      prior_score: 0.8
+      status: prior
+    - head: MRK
+      tail: TRT
+      prior_score: 0.7
+      status: prior
 
   OCI:
     - head: TRT
       tail: GST
-      count: 20
-      status: core
+      prior_score: 1.0
+      status: prior
     - head: ABS
       tail: GST
-      count: 10
-      status: core
+      prior_score: 0.9
+      status: prior
     - head: BIS
       tail: GST
-      count: 8
-      status: core
+      prior_score: 0.9
+      status: prior
+    - head: GENE
+      tail: GST
+      prior_score: 0.7
+      status: prior
     - head: TRT
-      tail: TRT
-      count: 5
-      status: core
+      tail: ABS
+      prior_score: 0.6
+      status: prior
+    - head: TRT
+      tail: BIS
+      prior_score: 0.6
+      status: prior
 
   LOI:
     - head: QTL
       tail: TRT
-      count: 20
-      status: core
+      prior_score: 1.0
+      status: prior
     - head: QTL
       tail: CHR
-      count: 15
-      status: core
+      prior_score: 1.0
+      status: prior
+    - head: GENE
+      tail: CHR
+      prior_score: 0.9
+      status: prior
+    - head: GENE
+      tail: QTL
+      prior_score: 0.8
+      status: prior
     - head: GENE
       tail: TRT
-      count: 10
-      status: core
+      prior_score: 0.7
+      status: prior
     - head: MRK
       tail: QTL
-      count: 10
-      status: core
+      prior_score: 0.9
+      status: prior
     - head: MRK
       tail: TRT
-      count: 8
-      status: core
+      prior_score: 0.8
+      status: prior
+    - head: MRK
+      tail: CHR
+      prior_score: 0.8
+      status: prior
+
+# Backward-compatible field for existing schema.py implementations that still
+# read relation_patterns. Treat these as domain priors, not empirical counts.
+# The count value is a compatibility pseudo-count and must not be reported as
+# train-set frequency in papers or ablations.
+relation_patterns:
+  CON:
+    - head: CROP
+      tail: VAR
+      count: 1
+      status: prior
+    - head: VAR
+      tail: CROP
+      count: 1
+      status: prior
+    - head: GENE
+      tail: GENE
+      count: 1
+      status: prior
+    - head: TRT
+      tail: TRT
+      count: 1
+      status: prior
+    - head: CROP
+      tail: CROP
+      count: 1
+      status: prior
+    - head: VAR
+      tail: VAR
+      count: 1
+      status: prior
+
+  USE:
+    - head: BM
+      tail: QTL
+      count: 1
+      status: prior
+    - head: BM
+      tail: GENE
+      count: 1
+      status: prior
+    - head: BM
+      tail: TRT
+      count: 1
+      status: prior
+    - head: BM
+      tail: MRK
+      count: 1
+      status: prior
+    - head: VAR
+      tail: BM
+      count: 1
+      status: prior
+    - head: CROP
+      tail: BM
+      count: 1
+      status: prior
+
+  HAS:
+    - head: VAR
+      tail: TRT
+      count: 1
+      status: prior
+    - head: CROP
+      tail: TRT
+      count: 1
+      status: prior
+    - head: QTL
+      tail: TRT
+      count: 1
+      status: prior
+    - head: VAR
+      tail: GENE
+      count: 1
+      status: prior
+    - head: GENE
+      tail: TRT
+      count: 1
+      status: prior
+
+  AFF:
+    - head: GENE
+      tail: TRT
+      count: 1
+      status: prior
+    - head: ABS
+      tail: TRT
+      count: 1
+      status: prior
+    - head: BIS
+      tail: TRT
+      count: 1
+      status: prior
+    - head: ABS
+      tail: GENE
+      count: 1
+      status: prior
+    - head: BIS
+      tail: GENE
+      count: 1
+      status: prior
+    - head: TRT
+      tail: TRT
+      count: 1
+      status: prior
+    - head: QTL
+      tail: TRT
+      count: 1
+      status: prior
+    - head: MRK
+      tail: TRT
+      count: 1
+      status: prior
+
+  OCI:
+    - head: TRT
+      tail: GST
+      count: 1
+      status: prior
+    - head: ABS
+      tail: GST
+      count: 1
+      status: prior
+    - head: BIS
+      tail: GST
+      count: 1
+      status: prior
+    - head: GENE
+      tail: GST
+      count: 1
+      status: prior
+    - head: TRT
+      tail: ABS
+      count: 1
+      status: prior
+    - head: TRT
+      tail: BIS
+      count: 1
+      status: prior
+
+  LOI:
+    - head: QTL
+      tail: TRT
+      count: 1
+      status: prior
+    - head: QTL
+      tail: CHR
+      count: 1
+      status: prior
+    - head: GENE
+      tail: CHR
+      count: 1
+      status: prior
+    - head: GENE
+      tail: QTL
+      count: 1
+      status: prior
+    - head: GENE
+      tail: TRT
+      count: 1
+      status: prior
+    - head: MRK
+      tail: QTL
+      count: 1
+      status: prior
+    - head: MRK
+      tail: TRT
+      count: 1
+      status: prior
+    - head: MRK
+      tail: CHR
+      count: 1
+      status: prior
 
 relation_types:
   CON:
     name: contains
-    desc: Belongs-to, contains, synonym, category, component, material-source, or linked-content relation. This relation is intentionally broad and should not be restricted to only VAR/CROSS to CROP.
+    desc: >
+      Belongs-to, alias/synonym, taxonomy/category, material-source, explicit
+      containment, membership, or equivalence relation. Use CON only when the
+      text explicitly states identity, alias, inclusion, membership, source, or
+      category. Do not use CON as a fallback for vague co-occurrence.
     allowed_patterns:
-      - head: [CROP, VAR, CROSS, GENE, QTL, TRT, BM, ABS, BIS, CHR, MRK]
-        tail: [CROP, VAR, CROSS, GENE, QTL, TRT, BM, ABS, BIS, CHR, MRK]
+      - head: [CROP]
+        tail: [VAR, CROP]
+      - head: [VAR]
+        tail: [CROP, VAR]
+      - head: [GENE]
+        tail: [GENE]
+      - head: [TRT]
+        tail: [TRT]
+      - head: [QTL]
+        tail: [QTL, CHR]
+      - head: [MRK]
+        tail: [MRK]
     core_examples:
       - pattern: CROP-CON-VAR
         note: A crop contains, includes, or is represented by a variety or plant material.
+      - pattern: VAR-CON-CROP
+        note: A variety, line, accession, or material belongs to a crop species.
       - pattern: GENE-CON-GENE
-        note: Gene alias, subtype, family member, or gene containment relation.
+        note: Gene alias, full-name abbreviation, subtype, family member, or gene containment relation.
       - pattern: TRT-CON-TRT
         note: Trait hierarchy, synonym, component, or equivalence relation.
-      - pattern: CROP-CON-CROP
-        note: Crop category, species, or taxonomic relation.
-      - pattern: VAR-CON-VAR
-        note: Variety, accession, material, or alias relation.
     triggers:
       - belongs to
       - contains
@@ -340,21 +621,30 @@ relation_types:
       - cultivar of
       - variety of
       - accession of
-      - material
+      - alias
+      - synonym
+      - abbreviated as
+      - also known as
       - component
-      - content
 
   USE:
     name: uses
-    desc: Uses, adopts, applies, utilizes, develops by, selects through, or relies on a method, material, gene, marker, QTL, trait, or resource. BM is frequently used as the head entity in this relation.
+    desc: >
+      Uses, adopts, applies, utilizes, develops by, selects through, or relies on
+      a method, material, marker, QTL, gene, trait, or resource. USE should imply
+      an instrumental or procedural role, not mere association.
     allowed_patterns:
-      - head: [BM, VAR, CROP, CROSS, GENE, MRK, QTL, TRT, CHR, BIS]
-        tail: [BM, QTL, GENE, TRT, MRK, VAR, CROSS, CROP, ABS, CHR, GST]
+      - head: [BM]
+        tail: [QTL, GENE, TRT, MRK, VAR, CROP]
+      - head: [VAR, CROP, CROSS]
+        tail: [BM, MRK, GENE, QTL]
+      - head: [GENE, MRK, QTL]
+        tail: [BM, TRT]
     core_examples:
       - pattern: BM-USE-QTL
         note: A breeding or analysis method uses QTL information.
       - pattern: BM-USE-GENE
-        note: A method uses or targets a gene.
+        note: A method uses, targets, or analyzes a gene.
       - pattern: BM-USE-TRT
         note: A method is applied to trait selection, analysis, or evaluation.
       - pattern: BM-USE-MRK
@@ -386,10 +676,21 @@ relation_types:
 
   HAS:
     name: has
-    desc: Has, carries, exhibits, contains, displays, or is characterized by a trait, gene, stress response, locus, or other property. VAR/CROP to TRT is central but not the only valid combination.
+    desc: >
+      Has, carries, exhibits, contains, displays, or is characterized by a trait,
+      gene, stress response, locus, or property. Prefer HAS for possession or
+      phenotypic/property attribution.
     allowed_patterns:
-      - head: [VAR, CROP, QTL, GENE, TRT, BM, ABS, CROSS]
-        tail: [TRT, GENE, BIS, ABS, VAR, CROP, GST, QTL]
+      - head: [VAR, CROP]
+        tail: [TRT, GENE, QTL]
+      - head: [QTL]
+        tail: [TRT, GENE]
+      - head: [GENE]
+        tail: [TRT]
+      - head: [TRT]
+        tail: [TRT]
+      - head: [CROSS]
+        tail: [TRT, GENE]
     core_examples:
       - pattern: VAR-HAS-TRT
         note: A variety has or exhibits a trait.
@@ -424,19 +725,30 @@ relation_types:
 
   AFF:
     name: affects
-    desc: Affects, regulates, controls, causes, responds to, is associated with, is correlated with, contributes to, or influences another entity. This relation is not limited to stress/gene/QTL/marker to trait.
+    desc: >
+      Affects, regulates, controls, causes, responds to, is associated with, is
+      correlated with, contributes to, or influences another entity. Prefer AFF
+      for causal, regulatory, response, or association statements.
     allowed_patterns:
-      - head: [GENE, ABS, BIS, TRT, QTL, BM, VAR, MRK, CROP, CHR]
-        tail: [TRT, GENE, ABS, CROP, VAR, BIS, GST, QTL, BM, CHR]
+      - head: [GENE, QTL, MRK]
+        tail: [TRT, GENE]
+      - head: [ABS, BIS]
+        tail: [TRT, GENE, CROP, VAR]
+      - head: [TRT]
+        tail: [TRT, GENE, CROP, VAR]
+      - head: [BM]
+        tail: [TRT, GENE, QTL, MRK]
+      - head: [VAR, CROP]
+        tail: [TRT, GENE]
     core_examples:
       - pattern: GENE-AFF-TRT
         note: A gene affects, controls, or regulates a trait.
       - pattern: ABS-AFF-TRT
         note: Abiotic stress affects a trait.
+      - pattern: BIS-AFF-TRT
+        note: Biotic stress affects a trait.
       - pattern: ABS-AFF-GENE
         note: Stress affects gene expression or gene function.
-      - pattern: TRT-AFF-TRT
-        note: One trait affects or correlates with another trait.
       - pattern: QTL-AFF-TRT
         note: A QTL affects, controls, or is associated with a trait.
     triggers:
@@ -467,10 +779,19 @@ relation_types:
 
   OCI:
     name: occurs_in
-    desc: Occurs in, is observed in, is measured during, is expressed during, appears under, or is detected in a stage, condition, period, material, or context. TRT/ABS/BIS to GST is central, while genuine long-tail combinations are preserved.
+    desc: >
+      Occurs in, is observed in, is measured during, is expressed during, appears
+      under, or is detected in a stage, condition, period, material, or context.
+      Prefer OCI for temporal/stage/context location, not genomic location.
     allowed_patterns:
-      - head: [TRT, ABS, BIS, GST, VAR, CROSS, QTL]
-        tail: [GST, TRT, ABS, VAR, CROP, CROSS]
+      - head: [TRT, GENE]
+        tail: [GST]
+      - head: [ABS, BIS]
+        tail: [GST]
+      - head: [TRT]
+        tail: [ABS, BIS]
+      - head: [VAR, CROP]
+        tail: [GST, ABS, BIS]
     core_examples:
       - pattern: TRT-OCI-GST
         note: A trait is observed or measured at a growth stage.
@@ -478,8 +799,8 @@ relation_types:
         note: Abiotic stress occurs or is applied at a stage.
       - pattern: BIS-OCI-GST
         note: Biotic stress occurs or is observed at a stage.
-      - pattern: TRT-OCI-TRT
-        note: A trait or phenotype occurs in the context of another trait or condition.
+      - pattern: GENE-OCI-GST
+        note: A gene is expressed or observed during a stage.
     triggers:
       - observed at
       - observed in
@@ -499,15 +820,28 @@ relation_types:
 
   LOI:
     name: located_in
-    desc: Located in, mapped to, linked to, positioned on, assigned to, or associated with a chromosome, genomic interval, QTL, marker, gene, or trait. QTL to TRT is a frequent core pattern and must not be filtered by a CHR-only schema.
+    desc: >
+      Located in, mapped to, linked to, positioned on, assigned to, or associated
+      with a chromosome, genomic interval, QTL, marker, gene, or trait. Use LOI
+      for genomic/mapping/linkage location, not temporal or experimental context.
     allowed_patterns:
-      - head: [QTL, GENE, MRK, CHR, TRT, BM, ABS, VAR, CROP]
-        tail: [TRT, CHR, QTL, MRK, GENE, GST, VAR, BIS, ABS]
+      - head: [QTL]
+        tail: [TRT, CHR, GENE, MRK]
+      - head: [GENE]
+        tail: [CHR, QTL, TRT]
+      - head: [MRK]
+        tail: [QTL, TRT, CHR, GENE]
+      - head: [CHR]
+        tail: [QTL, GENE, MRK]
+      - head: [TRT]
+        tail: [QTL, MRK, CHR]
     core_examples:
       - pattern: QTL-LOI-TRT
         note: A QTL is mapped to or associated with a trait.
       - pattern: QTL-LOI-CHR
         note: A QTL is located on a chromosome.
+      - pattern: GENE-LOI-CHR
+        note: A gene is located on or mapped to a chromosome.
       - pattern: GENE-LOI-TRT
         note: A gene is mapped to or associated with a trait or trait locus.
       - pattern: MRK-LOI-QTL

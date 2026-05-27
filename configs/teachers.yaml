@@ -1,12 +1,7 @@
-# SPRD Multi-Teacher Pool Configuration
-#
-# Usage:
-#   MODE=multi_sample TEACHERS_CONFIG=configs/teachers.yaml bash scripts/01_augment_sprd.sh
-#
-# 注意：api_key 直接写在这里，不要提交到公开仓库。
+# configs/teachers.yaml
 
-api_key: "sk-lCW6tJ00kxwKrLpJ3zDuZthgDq4PyZfbwnE7Quf1yu82sINH"
-base_url: https://api3.wlai.vip/v1
+api_key_env: DEEPSEEK_API_KEY
+base_url: https://api.siliconflow.cn/v1
 
 max_tokens: 4096
 timeout: 120
@@ -15,26 +10,28 @@ max_retries: 5
 system_prompt: >-
   You are an expert information extraction annotator in the agricultural and biological domain.
   Follow the requested schema and output format exactly. Do not add markdown fences,
-  tables, or explanations outside the required tags.
+  tables, or explanations outside the required tags. Use only evidence grounded in the text.
 
-# multi_teacher: 同一个中转站，不同模型；或同一模型不同温度。
+multi_sample:
+  name_prefix: deepseek_v3_sample
+  model: deepseek-ai/DeepSeek-V3.2
+  temperatures: [0.2, 0.6, 1.0]
+
 teachers:
-  - name: teacher_low_temp
-    model: deepseek-v3.2
+  - name: deepseek_v3_low_temp
+    model: deepseek-ai/DeepSeek-V3.2
     temperature: 0.2
     enabled: true
 
-  - name: teacher_mid_temp
-    model: deepseek-v3.2
+  - name: deepseek_v3_mid_temp
+    model: deepseek-ai/DeepSeek-V3.2
     temperature: 0.6
     enabled: true
 
-# multi_sample: 一个模型，多温度采样。
-multi_sample:
-  name_prefix: deepseek_v3_sample
-  model: deepseek-v3.2
-  temperatures: [0.2, 0.6, 1.0]
+single_teacher:
+  name: deepseek_v3_single
+  model: deepseek-ai/DeepSeek-V3.2
+  temperature: 0.3
 
-# single_teacher debug 用。
-model: deepseek-v3.2
+model: deepseek-ai/DeepSeek-V3.2
 temperature: 0.3

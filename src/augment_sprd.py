@@ -1136,6 +1136,452 @@ def generate_multi_teacher_candidates(
     return candidates
 
 
+
+# ============================================================
+# Adapted Trainable Output Normalization
+# ============================================================
+
+ADAPTED_VALID_ENTITY_TYPES = set(DEFAULT_ENTITY_TYPES)
+ADAPTED_VALID_REL_TYPES = set(DEFAULT_RELATION_TYPES)
+ADAPTED_TYPED_SPAN_RE = re.compile(r"^(.*?)\s*\(\s*\[(?:T|TYPE)\]\s*([A-Z]+)\s*\)\s*$")
+ADAPTED_SPACE_RE = re.compile(r"\s+")
+
+
+def _adapt_norm_space(value: Any) -> str:
+    return ADAPTED_SPACE_RE.sub(" ", str(value or "")).strip()
+
+
+def _adapt_clean_typed_span(value: Any) -> Tuple[str, str]:
+    """Remove parser artifacts such as 'NaCl ([T] ABS)' from candidate spans."""
+    value = _adapt_norm_space(value)
+    m = ADAPTED_TYPED_SPAN_RE.match(value)
+    if m:
+        return _adapt_norm_space(m.group(1)), _adapt_norm_space(m.group(2))
+    return value, ""
+
+
+def _adapt_find_all(text: str, span: str) -> List[int]:
+    if not span:
+        return []
+    out, start = [], 0
+    while True:
+        idx = text.find(span, start)
+        if idx < 0:
+            break
+        out.append(idx)
+        start = idx + max(1, len(span))
+    return out
+
+
+def _adapt_make_id(text: str, task_type: str) -> str:
+    import hashlib
+    return hashlib.sha1(f"{task_type}\t{text}".encode("utf-8")).hexdigest()[:16]
+
+
+def _adapt_is_supported_target(target: str, fallback: Optional[bool] = None) -> bool:
+    target = str(target or "")
+    if re.search(r"\[SUPPORTED\]\s*Yes", target, flags=re.I):
+        return True
+    if re.search(r"\[SUPPORTED\]\s*No", target, flags=re.I):
+        return False
+    return bool(fallback)
+
+
+def _adapt_negative_error_type(negative_type: str) -> str:
+    return _negative_error_type(negative_type)
+
+
+def _adapt_positive_evidence(text: str, candidate: Dict[str, Any], task_type: str) -> str:
+    return _positive_evidence_fallback(text, candidate, task_type)
+
+
+def _adapt_normalize_entity(
+    text: str,
+    ent: Dict[str, Any],
+    *,
+    require_valid_label: bool = True,
+    preferred_start: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    span, inferred_type = _adapt_clean_typed_span(ent.get("text", ""))
+    label = _adapt_norm_space(ent.get("label") or ent.get("type") or inferred_type)
+    if require_valid_label and label not in ADAPTED_VALID_ENTITY_TYPES:
+        return None
+    if not span:
+        return None
+
+    start, end = ent.get("start"), ent.get("end")
+    try:
+        start = int(start) if start is not None else preferred_start
+        end = int(end) if end is not None else None
+    except Exception:
+        start, end = preferred_start, None
+
+    if start is not None and end is not None and 0 <= start <= end <= len(text) and text[start:end] == span:
+        return {"start": start, "end": end, "text": span, "label": label}
+
+    hits = _adapt_find_all(text, span)
+    if not hits:
+        return None
+    if preferred_start is not None and preferred_start in hits:
+        start = preferred_start
+    else:
+        start = hits[0]
+    return {"start": start, "end": start + len(span), "text": span, "label": label}
+
+
+def _adapt_entity_key(ent: Dict[str, Any], with_offset: bool = True) -> Tuple[Any, ...]:
+    if with_offset and ent.get("start") is not None and ent.get("end") is not None:
+        return (ent.get("start"), ent.get("end"), ent.get("label"), ent.get("text"))
+    return (_normalize_text(ent.get("text", "")), _normalize_label(ent.get("label", "")))
+
+
+def _adapt_dedupe_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen, out = set(), []
+    for ent in entities or []:
+        key = _adapt_entity_key(ent, with_offset=True)
+        if key not in seen:
+            seen.add(key)
+            out.append(ent)
+    out.sort(key=lambda x: (x.get("start", 10**9), x.get("end", 10**9), x.get("label", ""), x.get("text", "")))
+    return out
+
+
+def _adapt_find_entity_offset(
+    text: str,
+    span: str,
+    label: str,
+    entities: List[Dict[str, Any]],
+    preferred_start: Optional[int] = None,
+) -> Optional[Tuple[int, int]]:
+    matches = [e for e in entities if e.get("text") == span and e.get("label") == label]
+    if preferred_start is not None:
+        for ent in matches:
+            if ent.get("start") == preferred_start:
+                return int(ent["start"]), int(ent["end"])
+    if matches:
+        ent = matches[0]
+        return int(ent["start"]), int(ent["end"])
+    hits = _adapt_find_all(text, span)
+    if hits:
+        return hits[0], hits[0] + len(span)
+    return None
+
+
+def _adapt_normalize_relation(
+    text: str,
+    rel: Dict[str, Any],
+    entities: List[Dict[str, Any]],
+    *,
+    require_valid_labels: bool = True,
+) -> Optional[Dict[str, Any]]:
+    head, inferred_head_type = _adapt_clean_typed_span(rel.get("head", ""))
+    tail, inferred_tail_type = _adapt_clean_typed_span(rel.get("tail", ""))
+    head_type = _adapt_norm_space(rel.get("head_type") or inferred_head_type)
+    tail_type = _adapt_norm_space(rel.get("tail_type") or inferred_tail_type)
+    label = _adapt_norm_space(rel.get("label") or rel.get("relation"))
+
+    if require_valid_labels:
+        if head_type not in ADAPTED_VALID_ENTITY_TYPES or tail_type not in ADAPTED_VALID_ENTITY_TYPES:
+            return None
+        if label not in ADAPTED_VALID_REL_TYPES:
+            return None
+    if not head or not tail:
+        return None
+
+    def _side_offset(side: str, span: str, typ: str) -> Optional[Tuple[int, int]]:
+        start, end = rel.get(f"{side}_start"), rel.get(f"{side}_end")
+        try:
+            start = int(start) if start is not None else None
+            end = int(end) if end is not None else None
+        except Exception:
+            start, end = None, None
+        if start is not None and end is not None and 0 <= start <= end <= len(text) and text[start:end] == span:
+            return start, end
+        return _adapt_find_entity_offset(text, span, typ, entities, preferred_start=start)
+
+    h = _side_offset("head", head, head_type)
+    t = _side_offset("tail", tail, tail_type)
+    if h is None or t is None:
+        return None
+
+    return {
+        "head": head,
+        "head_start": h[0],
+        "head_end": h[1],
+        "head_type": head_type,
+        "label": label,
+        "tail": tail,
+        "tail_start": t[0],
+        "tail_end": t[1],
+        "tail_type": tail_type,
+    }
+
+
+def _adapt_relation_key(rel: Dict[str, Any], with_offset: bool = True) -> Tuple[Any, ...]:
+    if with_offset and rel.get("head_start") is not None and rel.get("tail_start") is not None:
+        return (
+            rel.get("head_start"), rel.get("head_end"), rel.get("head_type"), rel.get("label"),
+            rel.get("tail_start"), rel.get("tail_end"), rel.get("tail_type"),
+        )
+    return (
+        _normalize_text(rel.get("head", "")), _normalize_label(rel.get("head_type", "")),
+        _normalize_label(rel.get("label", "")),
+        _normalize_text(rel.get("tail", "")), _normalize_label(rel.get("tail_type", "")),
+    )
+
+
+def _adapt_dedupe_relations(relations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen, out = set(), []
+    for rel in relations or []:
+        key = _adapt_relation_key(rel, with_offset=True)
+        if key not in seen:
+            seen.add(key)
+            out.append(rel)
+    out.sort(key=lambda x: (x.get("head_start", 10**9), x.get("tail_start", 10**9), x.get("label", "")))
+    return out
+
+
+def _adapt_make_verify_input(text: str, candidate: Dict[str, Any], task_type: str) -> str:
+    return f"text: {text}\n[CANDIDATE] {_candidate_to_string(candidate, task_type)}"
+
+
+def _adapt_make_verify_target(supported: bool, evidence: str = "", error_type: str = "none") -> str:
+    if supported:
+        return f"[SUPPORTED] Yes [EVIDENCE] {evidence or 'supported'} [ERROR_TYPE] none"
+    return f"[SUPPORTED] No [EVIDENCE] not supported [ERROR_TYPE] {error_type or 'unsupported'}"
+
+
+def _adapt_normalize_verify_candidate(
+    text: str,
+    task_type: str,
+    candidate: Dict[str, Any],
+    gold_entities: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    if task_type == "ner":
+        return _adapt_normalize_entity(text, candidate, require_valid_label=True)
+    return _adapt_normalize_relation(text, candidate, gold_entities, require_valid_labels=True)
+
+
+def _adapt_dedupe_verify_examples(
+    record: Dict[str, Any],
+    task_type: str,
+    gold_entities: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    text = record.get("text", "")
+    merged: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+
+    for ex in record.get("verify_examples", []) or []:
+        cand = ex.get("candidate") or {}
+        supported = _adapt_is_supported_target(ex.get("verify_target", ""), ex.get("is_supported"))
+        norm_cand = _adapt_normalize_verify_candidate(text, task_type, cand, gold_entities)
+        if norm_cand is None:
+            continue
+
+        if supported:
+            evidence = _adapt_positive_evidence(text, norm_cand, task_type)
+            error_type = "none"
+        else:
+            evidence = "not supported"
+            error_type = _adapt_negative_error_type(ex.get("negative_type") or cand.get("negative_type") or "unsupported")
+
+        key = (task_type, supported, _candidate_key(norm_cand, task_type, include_types=True))
+        teacher = ex.get("teacher") or record.get("teacher") or ""
+        if key not in merged:
+            merged[key] = {
+                "verify_input": _adapt_make_verify_input(text, norm_cand, task_type),
+                "verify_target": _adapt_make_verify_target(supported, evidence, error_type),
+                "is_supported": supported,
+                "is_negative": not supported,
+                "negative_type": "" if supported else error_type,
+                "expected": "yes" if supported else "no",
+                "candidate": norm_cand,
+                "matched_verification_block": bool(ex.get("matched_verification_block", False)),
+                "teacher_agreement": [],
+                "support_votes": 0,
+                "reject_votes": 0,
+            }
+        if teacher and teacher not in merged[key]["teacher_agreement"]:
+            merged[key]["teacher_agreement"].append(teacher)
+        if supported:
+            merged[key]["support_votes"] += 1
+        else:
+            merged[key]["reject_votes"] += 1
+        merged[key]["matched_verification_block"] = merged[key]["matched_verification_block"] or bool(ex.get("matched_verification_block", False))
+
+    return list(merged.values())
+
+
+def _adapt_dedupe_contrastive_candidates(
+    record: Dict[str, Any],
+    task_type: str,
+    gold_entities: List[Dict[str, Any]],
+    gold_relations: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    text = record.get("text", "")
+    gold_items = gold_entities if task_type == "ner" else gold_relations
+    out, seen = [], set()
+
+    for pair in record.get("contrastive_candidates", []) or []:
+        pos = pair.get("positive") or (gold_items[0] if gold_items else None)
+        neg = pair.get("negative") or {}
+        if pos is None:
+            continue
+        norm_pos = _adapt_normalize_verify_candidate(text, task_type, pos, gold_entities)
+        norm_neg = _adapt_normalize_verify_candidate(text, task_type, neg, gold_entities)
+        if norm_pos is None or norm_neg is None:
+            continue
+        key = (
+            task_type,
+            _candidate_key(norm_pos, task_type, include_types=True),
+            _candidate_key(norm_neg, task_type, include_types=True),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "positive": norm_pos,
+            "negative": norm_neg,
+            "source": pair.get("source", "discovery_false_positive"),
+        })
+    return out
+
+
+def _adapt_infer_teacher_mode(record: Dict[str, Any]) -> str:
+    names = []
+    for item in record.get("teacher_outputs", []) or []:
+        name = str(item.get("teacher", ""))
+        if name:
+            names.append(name)
+    unique = sorted(set(names))
+    if len(unique) == 0:
+        return "hard_negative" if record.get("is_hard_negative") else "unknown"
+    if len(unique) == 1:
+        return "single_teacher"
+    if len({re.sub(r"_sample_t[0-9.]+$", "", x) for x in unique}) == 1:
+        return "multi_sample"
+    return "multi_teacher"
+
+
+def _adapt_record_for_training(
+    record: Dict[str, Any],
+    *,
+    output_style: str = "legacy",
+    keep_debug_fields: bool = True,
+) -> Dict[str, Any]:
+    """Normalize one generated augmented record before writing it to disk.
+
+    This is intentionally conservative:
+    - predict targets come from gold annotations, not teacher outputs;
+    - inconsistent positive samples keep predict supervision but lose evidence loss;
+    - hard negatives are verify-only;
+    - NER and RE targets are task-isolated;
+    - candidate-level verify/contrastive examples are de-duplicated.
+    """
+    text = record.get("text", "")
+    task_type = record.get("task_type") or infer_primary_task_type(record)
+    is_hard_negative = bool(record.get("is_hard_negative", False))
+
+    gold_entities = []
+    for ent in record.get("entities", []) or record.get("gold_entities", []) or []:
+        norm = _adapt_normalize_entity(text, ent, require_valid_label=True)
+        if norm is not None:
+            gold_entities.append(norm)
+    gold_entities = _adapt_dedupe_entities(gold_entities)
+
+    gold_relations = []
+    for rel in record.get("relations", []) or record.get("gold_relations", []) or []:
+        norm = _adapt_normalize_relation(text, rel, gold_entities, require_valid_labels=True)
+        if norm is not None:
+            gold_relations.append(norm)
+    gold_relations = _adapt_dedupe_relations(gold_relations)
+
+    loss_weights = {
+        "predict": 0.0 if is_hard_negative else 1.0,
+        "evidence": 0.0 if is_hard_negative or not record.get("is_consistent", False) else 1.0,
+        "verify": 1.0,
+        "contrastive": 1.0 if not is_hard_negative else 0.0,
+    }
+
+    if is_hard_negative:
+        verify_examples = []
+        if record.get("verify_input") and record.get("verify_target"):
+            verify_examples.append({
+                "verify_input": record["verify_input"],
+                "verify_target": record["verify_target"],
+                "is_supported": False,
+                "is_negative": True,
+                "negative_type": record.get("negative_type", "unsupported"),
+                "expected": "no",
+                "candidate": record.get("negative_candidate", {}),
+                "matched_verification_block": True,
+            })
+        evidence_target = ""
+        target_entities, target_relations = [], []
+        contrastive_candidates = []
+    else:
+        evidence_target = record.get("purified_evidence") or record.get("forward_reasoning") or ""
+        if loss_weights["evidence"] == 0.0:
+            # Keep the raw evidence in debug fields if requested, but do not expose it
+            # as trainable evidence/forward reasoning.
+            evidence_target = ""
+        verify_examples = _adapt_dedupe_verify_examples(record, task_type, gold_entities)
+        contrastive_candidates = _adapt_dedupe_contrastive_candidates(record, task_type, gold_entities, gold_relations)
+        if task_type == "ner":
+            target_entities, target_relations = gold_entities, []
+        else:
+            target_entities, target_relations = gold_entities, gold_relations
+
+    base = dict(record) if keep_debug_fields else {}
+    base.update({
+        "id": record.get("id") or record.get("sample_id") or _adapt_make_id(text, task_type),
+        "text": text,
+        "task_type": task_type,
+        "teacher_mode": _adapt_infer_teacher_mode(record),
+        "gold_entities": gold_entities,
+        "gold_relations": gold_relations,
+        "target_entities": target_entities,
+        "target_relations": target_relations,
+        "loss_weights": loss_weights,
+        "train_ready": True,
+        "is_hard_negative": is_hard_negative,
+    })
+
+    if output_style == "canonical":
+        return {
+            "id": base["id"],
+            "text": text,
+            "task_type": task_type,
+            "teacher_mode": base["teacher_mode"],
+            "is_hard_negative": is_hard_negative,
+            "is_consistent": bool(record.get("is_consistent", False)),
+            "gold_entities": gold_entities,
+            "gold_relations": gold_relations,
+            "target_entities": target_entities,
+            "target_relations": target_relations,
+            "evidence_target": evidence_target,
+            "verify_examples": verify_examples,
+            "contrastive_candidates": contrastive_candidates,
+            "loss_weights": loss_weights,
+            "negative_candidate": record.get("negative_candidate"),
+            "negative_type": record.get("negative_type", ""),
+        }
+
+    # Legacy-compatible output: keep old field names, but make their contents safe.
+    base["entities"] = gold_entities
+    base["relations"] = gold_relations
+    base["purified_entities"] = target_entities if task_type == "ner" else gold_entities
+    base["purified_relations"] = target_relations if task_type == "re" else []
+    base["purified_evidence"] = evidence_target
+    base["forward_reasoning"] = evidence_target
+    base["verify_examples"] = verify_examples
+    base["contrastive_candidates"] = contrastive_candidates
+    if is_hard_negative:
+        base["purified_entities"] = []
+        base["purified_relations"] = []
+        base["purified_evidence"] = ""
+        base["forward_reasoning"] = ""
+    return base
+
 # ============================================================
 # Main Augmentation Pipeline
 # ============================================================
@@ -1513,6 +1959,9 @@ def augment_dataset_sprd(
     batch_size: int = 10,
     schema: dict = None,
     num_workers: int = 4,
+    clean_output: bool = True,
+    output_style: str = "legacy",
+    keep_debug_fields: bool = True,
 ):
     """SPRD augmentation pipeline for the full dataset.
 
@@ -1611,11 +2060,29 @@ def augment_dataset_sprd(
                     )
                     continue
 
-                key = (augmented.get("text", ""), augmented.get("task_type", ""))
+                if clean_output:
+                    augmented_to_save = _adapt_record_for_training(
+                        augmented,
+                        output_style=output_style,
+                        keep_debug_fields=keep_debug_fields,
+                    )
+                    hard_negatives_to_save = [
+                        _adapt_record_for_training(
+                            hn,
+                            output_style=output_style,
+                            keep_debug_fields=keep_debug_fields,
+                        )
+                        for hn in hard_negatives
+                    ]
+                else:
+                    augmented_to_save = augmented
+                    hard_negatives_to_save = hard_negatives
+
+                key = (augmented_to_save.get("text", ""), augmented_to_save.get("task_type", ""))
                 if key not in existing_task_keys:
-                    results.append(augmented)
+                    results.append(augmented_to_save)
                     existing_task_keys.add(key)
-                    results.extend(hard_negatives)
+                    results.extend(hard_negatives_to_save)
                     processed_count += 1
 
             # Save checkpoint after each batch
@@ -1658,6 +2125,12 @@ def main():
     parser.add_argument("--batch_size", type=int, default=10)
     parser.add_argument("--num_workers", type=int, default=4,
                         help="Number of parallel workers for API calls")
+    parser.add_argument("--clean_output", type=_str2bool, nargs="?", const=True, default=True,
+                        help="Normalize generated records into trainable, task-isolated supervision before saving")
+    parser.add_argument("--output_style", type=str, default="legacy", choices=["legacy", "canonical"],
+                        help="legacy keeps original augmented fields; canonical emits compact trainable fields")
+    parser.add_argument("--keep_debug_fields", type=_str2bool, nargs="?", const=True, default=True,
+                        help="In legacy output, keep teacher_outputs/purification_report for debugging")
     parser.add_argument("--resume", type=_str2bool, nargs="?", const=True, default=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--config", type=str, default=None,
@@ -1738,6 +2211,9 @@ def main():
         batch_size=args.batch_size,
         schema=schema,
         num_workers=args.num_workers,
+        clean_output=args.clean_output,
+        output_style=args.output_style,
+        keep_debug_fields=args.keep_debug_fields,
     )
 
 

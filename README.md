@@ -1,340 +1,160 @@
-# SPRD: Schema-aware Purified Rationale Distillation for Low-resource Agricultural Information Extraction
+# SPRD: Schema-guided Stepwise, Reverse, and Contrastive Distillation for Low-resource Agricultural IE
 
-SPRD 是一个面向低资源农业/育种信息抽取的 **Schema-aware Purified Rationale Distillation** 框架。它不再把通用 CoT 当作蒸馏目标，而是把 rationale 改造成 **IE-specific structured evidence**，并通过 verification、multi-teacher purification、schema-aware hard negatives 和 candidate-level contrastive learning 来提升 NER/RE 的监督质量。
-
-本仓库当前推荐路径是：
+SPRD 是一个面向低资源农业/育种信息抽取的蒸馏训练框架。当前版本的核心思想是：
 
 ```text
-Qwen2.5-7B-Instruct + LoRA + CausalLM + SPRD Module A/B/C/D + 单机/多机多卡训练
+gold label 决定“抽取答案是什么”
+teacher model 只生成“为什么 gold label 成立”的结构化 IE evidence
+student / rule / optional discovery 负责暴露错误候选，用于 reverse verification 和 contrastive learning
 ```
 
-T5/Seq2Seq 相关逻辑只作为 legacy baseline 兼容路径，不是完整 SPRD 主实现。
+因此，SPRD **不是让 teacher 在已有 gold label 的样本上重新标注一批 positive labels 再聚合**。  
+相反，SPRD 采用 **gold-conditioned evidence distillation**：给定 `text + gold entities / gold relations`，让强 teacher 生成与 gold label 对齐的结构化中间监督信号。
+
+当前推荐路径：
+
+```text
+Qwen2.5/Qwen3 Instruct student
++ LoRA / full fine-tuning
++ CausalLM text-to-text training
++ gold-conditioned IE evidence
++ reverse candidate verification
++ self-adversarial / rule-based contrastive negatives
++ rationale-free inference
+```
+
+T5/Seq2Seq 相关逻辑只作为 legacy baseline；Qwen CausalLM 是当前主线。
 
 ---
 
-## 1. 核心任务
+## 1. 方法定位
+
+SPRD 融合了三类思想，但针对 IE 任务做了重构。
+
+| 来源思想 | 原始动机 | SPRD 中的对应实现 |
+|---|---|---|
+| Distilling Step-by-Step | 用 LLM rationale 作为中间监督，训练时多任务学习，推理时不依赖 rationale | teacher 只基于 `text + gold label` 生成结构化 IE evidence |
+| RevThink | 从答案反向检查问题，训练模型内化 reverse reasoning | `verify_ner / verify_re`: 从 candidate label 反查文本是否支持 |
+| QCRD | positive/negative rationale contrastive distillation，用负知识提升学生 | gold evidence 作为 positive；student/rule/discovery 错误候选作为 negative |
+| Knowledge Purification | 多教师 rationale 冲突时做净化 | 当前不作为主线；多采样/多教师仅用于 evidence quality filtering，不替代 gold |
+
+一句话总结：
+
+```text
+SPRD = gold-conditioned structured evidence + reverse verification + contrastive negative learning
+```
+
+---
+
+## 2. 核心原则
+
+### 2.1 Gold controls labels
+
+人工 gold 标注永远是主任务监督：
+
+```text
+predict_ner target = gold entities
+predict_re  target = gold relations
+```
+
+teacher 不允许覆盖、删除或新增主任务 positive labels。
+
+### 2.2 Teacher controls evidence
+
+teacher 的职责是解释 gold label：
+
+```text
+text + gold entity   -> entity evidence
+text + gold relation -> relation evidence
+```
+
+teacher 生成的内容用于：
+
+```text
+explain_ner / explain_re
+forward_ner / forward_re
+verification evidence
+quality filtering
+```
+
+不用于替换 gold labels。
+
+### 2.3 Negatives come from candidates, not pseudo-positive relabeling
+
+负样本来源包括：
+
+```text
+rule-based hard negatives
+student self-adversarial predictions
+optional teacher discovery false positives
+schema-valid but unsupported candidates
+```
+
+负样本不能进入 `predict_*` 或 `explain_*` 的普通 CE target，只能进入：
+
+```text
+verify_* target: SUPPORTED No
+contrastive loss: repel negative rationale/candidate
+```
+
+### 2.4 Rationale-free inference
+
+训练时可以使用 evidence、verification 和 contrastive losses；推理时只执行：
+
+```text
+predict_ner: text -> entities
+predict_re: text + predicted entities -> relations
+```
+
+不需要 teacher，不需要 evidence，不需要 reverse verification。
+
+---
+
+## 3. 任务定义
 
 目标是从农业/杂粮育种文本中抽取结构化信息。
 
-### 1.1 NER
+### 3.1 NER
 
 识别 12 种实体类型：
 
 | 标签 | 含义 | 示例 |
 |---|---|---|
-| `CROP` | 作物 | 谷子、玉米 |
-| `VAR` | 品种 | 晋谷21号 |
-| `TRT` | 性状 | 株高、千粒重、抗倒伏性 |
-| `GST` | 生育时期 | 出苗期、拔节期 |
-| `GENE` | 基因 | Waxy、Rht-B1 |
-| `QTL` | 数量性状位点 | qPH3.1 |
-| `MRK` | 分子标记 | SSR-Xgwm20 |
-| `CHR` | 染色体 | Chr1、Chr2 |
-| `BM` | 育种方法 | 杂交育种、回交 |
-| `CROSS` | 亲本/杂交组合 | A×B |
-| `ABS` | 非生物胁迫 | 干旱胁迫、盐胁迫 |
-| `BIS` | 生物胁迫 | 螟虫、蚜虫 |
+| `CROP` | 作物种类 / crop species | foxtail millet, maize, rice |
+| `VAR` | 品种、材料、品系、种质 | 晋谷21号, Yugu 1, recombinant inbred line |
+| `TRT` | 性状、表型、指标、抗性/耐性 | plant height, grain yield, drought tolerance |
+| `GST` | 生育时期 / developmental stage | seedling stage, flowering stage |
+| `GENE` | 基因、等位基因、转录本、基因家族 | SiPSY1, Waxy, ABI5 |
+| `QTL` | 数量性状位点 / trait locus | qPH3.1, qYPC7 |
+| `MRK` | 分子标记 / SNP / SSR / InDel | RM190, SNP_12345 |
+| `CHR` | 染色体 / linkage group | Chr1, chromosome 3, LG5 |
+| `BM` | 育种或遗传分析方法 | GWAS, QTL mapping, marker-assisted selection |
+| `CROSS` | 显式杂交组合 / 亲本组合 | A × B, cross combination |
+| `ABS` | 非生物胁迫 | drought stress, NaCl, salt stress |
+| `BIS` | 生物胁迫 | aphid infestation, rust disease |
 
-### 1.2 RE
+### 3.2 RE
 
 抽取 6 种关系类型：
 
-| 标签 | 含义 | 示例 |
+| 标签 | 含义 | 常见模式 |
 |---|---|---|
-| `CON` | contains / belongs-to / category relation | `CROP-CON-VAR` |
+| `CON` | contains / belongs-to / alias / category | `CROP-CON-VAR`, `GENE-CON-GENE` |
 | `USE` | uses / adopts / utilizes | `BM-USE-QTL`, `VAR-USE-BM` |
-| `HAS` | has / carries / exhibits | `VAR-HAS-TRT` |
+| `HAS` | has / carries / exhibits | `VAR-HAS-TRT`, `CROP-HAS-TRT` |
 | `AFF` | affects / regulates / associated with | `GENE-AFF-TRT`, `ABS-AFF-TRT` |
-| `OCI` | occurs in / observed during | `TRT-OCI-GST` |
-| `LOI` | located in / mapped to / linked to | `QTL-LOI-TRT`, `QTL-LOI-CHR` |
+| `OCI` | occurs in / observed during | `TRT-OCI-GST`, `GENE-OCI-GST` |
+| `LOI` | located in / mapped to / linked to | `QTL-LOI-CHR`, `MRK-LOI-QTL` |
 
-注意：关系标签只有 6 种，但 `head_type-relation-tail_type` 的具体组合很多。当前实现采用 **frequency-aware schema**：
-
-```text
-实体类型 / 关系类型 = 硬约束
-关系组合 = 频率先验，不作为绝对硬白名单
-gold annotation = 永远优先，不被 schema 删除
-rare observed pattern = 保留，但低分
-unseen pattern = 不作为 teacher positive，可转 hard negative
-```
+关系标签是硬集合；具体 `head_type-relation-tail_type` 组合是 frequency-aware schema prior，不是 exhaustive whitelist。
 
 ---
 
-## 2. 当前项目结构
+## 4. 数据格式
 
-推荐目录结构如下：
+### 4.1 原始 gold 数据
 
-```text
-SPRD/
-├── configs/
-│   ├── qwen1.5b_sprd.yaml
-│   ├── llama3b_p100_sprd.yaml
-│   ├── qwen7b_sprd_lora_a100x4.yaml
-│   ├── qwen7b_sprd_fullft_a100x4.yaml
-│   ├── qwen7b_sprd_multigpu_patch.yaml
-│   ├── ds_zero2_sprd.json
-│   ├── ds_zero3_sprd.json
-│   ├── schema.yaml
-│   └── teachers.yaml
-├── dataset/
-│   ├── train.json
-│   ├── val.json
-│   └── test.json
-├── prompts/
-│   ├── __init__.py
-│   └── schema_evidence.py
-├── scripts/
-│   ├── 00_setup_env.sh
-│   ├── 01_augment_sprd.sh
-│   ├── 02_train_sprd_multigpu.sh
-│   ├── 03_evaluate_sprd.sh
-│   ├── 04_evaluate_sprd_oracle_re.sh
-│   ├── 05_run_full_sprd.sh
-│   └── README_sprd_commands.md
-└── src/
-    ├── __init__.py
-    ├── augment_sprd.py
-    ├── config.py
-    ├── data_loader.py
-    ├── evaluate.py
-    ├── metrics.py
-    ├── model_utils.py
-    ├── purification.py
-    ├── schema.py
-    ├── teacher_clients.py
-    ├── train.py
-    └── utils.py
-```
-
-### 2.1 关键文件职责
-
-| 文件 | 作用 |
-|---|---|
-| `src/augment_sprd.py` | SPRD 数据增强入口，串联 Module A/B/C/D |
-| `src/schema.py` | frequency-aware schema，提供 `get_schema_status()` / `is_schema_valid()` 等 |
-| `src/purification.py` | Module C，多教师 evidence/candidate 净化 |
-| `src/model_utils.py` | `SPRDTrainer`、多任务 loss、candidate-level contrastive |
-| `src/train.py` | 训练入口，支持 Qwen CausalLM、LoRA、DeepSpeed、多卡 |
-| `src/evaluate.py` | rationale-free 推理评估，支持 LoRA adapter 自动加载 |
-| `src/metrics.py` | NER/RE micro-F1、per-type F1、sample_id 隔离 |
-| `src/data_loader.py` | json/jsonl 加载、NER/RE 展开、linearize/parse |
-| `src/config.py` | YAML + CLI 配置解析 |
-| `src/teacher_clients.py` | 多教师 API 池，支持 `multi_teacher` 和 `multi_sample` |
-| `prompts/schema_evidence.py` | Module A/B/C/D prompt 和 schema formatter |
-| `configs/schema.yaml` | 实体/关系 schema、触发词、frequency-aware policy |
-| `configs/teachers.yaml` | 多教师池配置 |
-| `configs/ds_zero2_sprd.json` | 推荐默认 DeepSpeed ZeRO-2 配置 |
-| `configs/ds_zero3_sprd.json` | 显存不足时使用 ZeRO-3 |
-
----
-
-## 3. 方法概览
-
-SPRD 分为三个阶段：
-
-```text
-Stage 1: 数据增强
-  raw gold data
-    -> Module A: Schema-aware Evidence
-    -> Module B: Discriminative Verification
-    -> Module C: Multi-teacher Purification
-    -> Module D: Hard Negatives + Candidate Contrastive Pairs
-
-Stage 2: 多任务训练
-  predict_ner / predict_re
-  explain_ner / explain_re
-  forward_ner / forward_re
-  verify_ner / verify_re
-  candidate-level contrastive
-
-Stage 3: rationale-free inference
-  predict_ner: text -> entities
-  predict_re: text + predicted_entities -> relations
-```
-
----
-
-## 4. Module A: Schema-aware Evidence Distillation
-
-Module A 将普通 rationale 改造成 IE-specific evidence。
-
-### 4.1 NER evidence 格式
-
-```text
-[ENTITY] 晋谷21号
-[TYPE] VAR
-[EVIDENCE_SPAN] 晋谷21号
-[CONTEXT_TRIGGER] 品种 / 选育 / 审定
-[BOUNDARY_REASON] 完整品种名，包含编号后缀
-[SCHEMA_NOTE] VAR 表示审定/登记/推广的品种名称
-```
-
-### 4.2 RE evidence 格式
-
-```text
-[HEAD] 晋谷21号 ([TYPE] VAR)
-[RELATION] USE
-[TAIL] 杂交育种 ([TYPE] BM)
-[EVIDENCE_SENTENCE] 晋谷21号采用杂交育种方法选育而成
-[TRIGGER] 采用
-[SCHEMA] VAR-USE-BM，品种采用育种方法
-[HEAD_ROLE] 品种
-[TAIL_ROLE] 育种方法
-```
-
-### 4.3 关键实现
-
-| 组件 | 说明 |
-|---|---|
-| `SCHEMA_EVIDENCE_PROMPTS` | evidence 生成 prompt |
-| `format_entity_types(schema)` | 动态注入实体 schema |
-| `format_relation_schema(schema)` | 动态注入 top-K 关系组合、触发词和 schema policy |
-| `parse_evidence_entities()` | block-splitting 解析 `[ENTITY]` blocks |
-| `parse_evidence_relations()` | block-splitting 解析 `[HEAD]` blocks |
-
----
-
-## 5. Module B: Discriminative Verification
-
-Module B 不生成新标签，而是判别 candidate 是否被文本支持。
-
-### 5.1 NER verification 格式
-
-```text
-[ENTITY] 晋谷21号
-[TYPE] VAR
-[SUPPORTED] Yes
-[EVIDENCE] 晋谷21号
-[ERROR_TYPE] none
-```
-
-错误类型：
-
-```text
-none / wrong_boundary / wrong_type / hallucinated / ambiguous
-```
-
-### 5.2 RE verification 格式
-
-```text
-[HEAD] 晋谷21号 ([TYPE] VAR)
-[RELATION] USE
-[TAIL] 杂交育种 ([TYPE] BM)
-[SUPPORTED] Yes
-[EVIDENCE] 晋谷21号采用杂交育种方法选育而成
-[SCHEMA_VALID] Yes
-[SCHEMA_STATUS] core
-[ERROR_TYPE] none
-```
-
-错误类型：
-
-```text
-none / wrong_relation / wrong_type / schema_violation / hallucinated / unsupported
-```
-
-### 5.3 训练权重
-
-```text
-verify_ner 使用 ner_gamma = 0.05
-verify_re  使用 re_gamma  = 0.10
-```
-
-hard negative 只进入 verification/candidate contrastive，不进入 `predict_*` 主任务 CE loss。
-
----
-
-## 6. Module C: Schema-aware Multi-teacher Purification
-
-Module C 将多个 teacher 的 evidence/candidates 净化为 consolidated supervision。
-
-### 6.1 净化层
-
-| 层 | 类型 | 规则 |
-|---|---|---|
-| Layer 1 | 硬约束 | entity/head/tail 必须可在原文定位 |
-| Layer 2 | schema status | 关系组合用 `core/observed/rare/unseen/...` 打分，而非简单硬过滤 |
-| Layer 3 | 软评分 | 多教师 agreement 越高，分数越高 |
-| Layer 4 | 硬约束 | gold 永远保留，不被 schema 或 teacher 覆盖 |
-
-### 6.2 schema status
-
-`schema.py` 中推荐提供：
-
-```python
-get_schema_status(head_type, relation, tail_type, schema)
-```
-
-返回：
-
-```text
-core / observed / rare / prior / label_only / unseen / invalid_entity / invalid_relation
-```
-
-处理策略：
-
-| status | 策略 |
-|---|---|
-| `core` | 强正向 prior |
-| `observed` | 正常保留 |
-| `rare` | 长尾真实组合，保留但分数较低 |
-| `prior` | 来自 YAML domain prior，保守保留 |
-| `label_only` | label 合法但组合不确定，低分 |
-| `unseen` | 非 gold candidate 不作为 positive，可转 hard negative |
-| `invalid_entity` / `invalid_relation` | 标签非法，转 hard negative 或丢弃 |
-
----
-
-## 7. Module D: Hard Negative + Candidate-level Contrastive
-
-Module D 重点提升 RE 的判别能力。
-
-### 7.1 hard negative 类型
-
-| 类型 | 来源 | 用途 |
-|---|---|---|
-| `schema_unseen` | 未在 train 中出现的组合 | 学习 schema 边界 |
-| `schema_invalid_label` | 非法实体/关系标签 | 学习标签空间边界 |
-| `schema_valid_unsupported` | schema 合法但文本不支持 | 学习 evidence grounding |
-| `discovery_false_positive` | teacher discovery 抽到但 verification 判 No | 抑制 LLM false positive |
-| `teacher_conflict` | 多教师对同一 span/pair 判断冲突 | 学习易混候选 |
-
-### 7.2 Candidate-level contrastive
-
-每个 pair 使用不同 candidate input：
-
-```text
-Positive:
-candidate_verify: <text> [CANDIDATE] [H] ... [R] correct_rel ...
-Target:
-[SUPPORTED] Yes ...
-
-Negative:
-candidate_verify: <text> [CANDIDATE] [H] ... [R] wrong_rel ...
-Target:
-[SUPPORTED] No ...
-```
-
-ranking loss：
-
-```text
-score = - CE_loss
-L = max(0, margin - score_pos + score_neg)
-```
-
-等价实现：
-
-```text
-L = max(0, margin + loss_pos - loss_neg)
-```
-
----
-
-## 8. 数据流
-
-### 8.1 原始数据
-
-`dataset/train.json`、`val.json`、`test.json` 是 JSON list 或 JSONL 均可。每条样本推荐格式：
+`dataset/train.json`、`val.json`、`test.json` 支持 JSON list 或 JSONL。推荐格式：
 
 ```json
 {
@@ -364,27 +184,459 @@ L = max(0, margin + loss_pos - loss_neg)
 }
 ```
 
-### 8.2 任务展开
+### 4.2 任务展开
 
-`expand_ie_tasks()` 会把一条 raw sample 展开成：
+一条 raw sample 会展开成两个任务视图：
 
 ```text
-task_type=ner -> target: entities only
-task_type=re  -> target: relations only if pipeline_re=true
+task_type=ner -> target = gold entities only
+task_type=re  -> target = gold relations only
 ```
 
-这点非常重要：NER 样本不能把 relations 混进 target。
+NER 任务不能把 relations 混进 target；RE 任务可以使用 gold 或 predicted entities 作为上下文，但 relation target 仍然来自 gold。
 
-### 8.3 增强数据
+---
 
-`augment_sprd.py` 输出推荐字段：
+## 5. Stage 1: Gold-conditioned Structured Evidence
+
+### 5.1 NER evidence
+
+输入 teacher：
+
+```text
+Text:
+...
+
+Gold entities:
+[E] ABI5 [T] GENE
+[E] foxtail millet [T] CROP
+```
+
+teacher 输出：
+
+```text
+[ENTITY] ABI5
+[TYPE] GENE
+[EVIDENCE_SPAN] ABI5
+[CONTEXT_TRIGGER] ABA Insensitive 5 (ABI5); transcription factor
+[BOUNDARY_REASON] ABI5 is an exact gene abbreviation span.
+[SCHEMA_NOTE] GENE includes gene symbols and gene-family names.
+```
+
+训练任务：
+
+```text
+explain_ner input  = text + gold entity
+explain_ner target = structured evidence for this gold entity
+```
+
+### 5.2 RE evidence
+
+输入 teacher：
+
+```text
+Text:
+...
+
+Gold triples:
+[H] ABA Insensitive 5 [T] GENE [R] CON [O] ABI5 [T] GENE
+```
+
+teacher 输出：
+
+```text
+[HEAD] ABA Insensitive 5 ([TYPE] GENE)
+[RELATION] CON
+[TAIL] ABI5 ([TYPE] GENE)
+[EVIDENCE_SENTENCE] ABA Insensitive 5 (ABI5) is a basic leucine zipper transcription factor.
+[TRIGGER] (ABI5)
+[SCHEMA] GENE-CON-GENE; alias/full-name relation
+[HEAD_ROLE] full name
+[TAIL_ROLE] abbreviation
+```
+
+训练任务：
+
+```text
+explain_re input  = text + gold relation
+explain_re target = structured evidence for this gold relation
+```
+
+### 5.3 Evidence filtering
+
+teacher evidence 必须通过基本校验：
+
+```text
+entity evidence_span 可在 text 中定位
+relation evidence_sentence 包含 head/tail 或能明确支持关系
+输出 block 数量与 gold item 对齐
+不能新增、删除、重命名 gold item
+不能把 unsupported evidence 当作 positive rationale
+```
+
+如果 evidence 不合格：
+
+```text
+predict loss 仍然保留
+evidence loss 降权或置 0
+记录 conflict / bad_evidence
+```
+
+---
+
+## 6. Stage 2: Reverse Candidate Verification
+
+Verification 是 IE 版 RevThink：从候选答案反查文本证据。
+
+### 6.1 verify_ner
+
+输入：
+
+```text
+text: ABA Insensitive 5 (ABI5) is a basic leucine zipper transcription factor.
+[CANDIDATE] [E] ABI5 [T] GENE
+```
+
+target：
+
+```text
+[SUPPORTED] Yes [EVIDENCE] ABI5 [ERROR_TYPE] none
+```
+
+错误候选：
+
+```text
+text: ABA Insensitive 5 (ABI5) is a basic leucine zipper transcription factor.
+[CANDIDATE] [E] ABI5 [T] BIS
+```
+
+target：
+
+```text
+[SUPPORTED] No [EVIDENCE] not supported [ERROR_TYPE] wrong_type
+```
+
+### 6.2 verify_re
+
+输入：
+
+```text
+text: ABA Insensitive 5 (ABI5) is a basic leucine zipper transcription factor.
+[CANDIDATE] [H] ABA Insensitive 5 [T] GENE [R] CON [O] ABI5 [T] GENE
+```
+
+target：
+
+```text
+[SUPPORTED] Yes [EVIDENCE] ABA Insensitive 5 (ABI5) is a basic leucine zipper transcription factor. [ERROR_TYPE] none
+```
+
+错误候选：
+
+```text
+text: ABA Insensitive 5 (ABI5) is a basic leucine zipper transcription factor.
+[CANDIDATE] [H] ABA Insensitive 5 [T] GENE [R] AFF [O] ABI5 [T] GENE
+```
+
+target：
+
+```text
+[SUPPORTED] No [EVIDENCE] not supported [ERROR_TYPE] wrong_relation
+```
+
+### 6.3 Verification error types
+
+NER:
+
+```text
+none / wrong_boundary / wrong_type / hallucinated / ambiguous
+```
+
+RE:
+
+```text
+none / wrong_relation / wrong_type / schema_violation / hallucinated / unsupported
+```
+
+---
+
+## 7. Stage 3: Negative Candidate Construction
+
+负样本不是普通生成目标。负样本用于 verification 和 contrastive learning。
+
+### 7.1 Rule-based negatives
+
+冷启动阶段使用规则构造负样本。
+
+NER negative types:
+
+```text
+wrong_type
+wrong_boundary
+partial_span
+overlong_span
+hallucinated
+ambiguous_method_or_trait
+```
+
+RE negative types:
+
+```text
+wrong_relation
+head_tail_swap
+cross_entity
+schema_valid_but_unsupported
+schema_unseen
+schema_invalid_label
+```
+
+### 7.2 Student self-adversarial negatives
+
+这是最贴近 QCRD 的部分。流程：
+
+```text
+1. 先用 gold + teacher evidence 训练一个 warm-up student
+2. 用 previous student checkpoint 在训练集上高温生成预测
+3. student prediction - gold = self-adversarial negatives
+4. 这些 negatives 进入 verify/contrastive，不进入 predict/explain CE
+```
+
+例子：
+
+```text
+student predicts:
+[E] LD [T] BM
+
+gold does not contain this span as BM
+schema says LD is BM only when explicitly method/procedure
+=> negative candidate
+```
+
+target：
+
+```text
+[SUPPORTED] No [EVIDENCE] not supported [ERROR_TYPE] ambiguous
+```
+
+### 7.3 Optional teacher discovery negatives
+
+teacher 可做 text-only discovery，但只用于 false-positive mining：
+
+```text
+teacher discovers candidate
+candidate not in gold
+candidate passes locatability
+candidate is not gold-overridden
+=> optional hard negative
+```
+
+teacher discovery 不能生成新的 positive labels，也不能覆盖 gold。
+
+---
+
+## 8. Stage 4: Contrastive Distillation
+
+Contrastive learning 学的是：
+
+```text
+pull student toward positive IE evidence
+push student away from negative rationale/candidate explanations
+```
+
+### 8.1 Positive knowledge
+
+来自 gold-conditioned teacher evidence：
+
+```text
+text + gold candidate -> high-quality structured evidence
+```
+
+### 8.2 Negative knowledge
+
+来自：
+
+```text
+rule-based negative candidate
+student self-adversarial negative candidate
+optional teacher discovery false positive
+```
+
+负样本不能作为普通 explain target。错误 rationale 不能用 CE 直接训练模型生成。
+
+### 8.3 Candidate-level contrastive loss
+
+记：
+
+```text
+loss_pos = CE(student_output, positive_evidence_or_verify_yes)
+loss_neg = CE(student_output, negative_rationale_or_verify_no)
+score = - CE
+```
+
+ranking form:
+
+```text
+L_contrastive = mean(max(0, margin + loss_pos - loss_neg))
+```
+
+目标：
+
+```text
+positive candidate 的 loss 更小
+negative candidate 的 loss 更大
+```
+
+在实现上，可先使用 conservative 版本：
+
+```text
+gold positives + hard negatives -> verify loss
+```
+
+再逐步加入 QCRD-style rationale contrastive。
+
+---
+
+## 9. Schema-aware Policy
+
+`configs/schema.yaml` 使用 frequency-aware schema。
+
+### 9.1 硬约束
+
+```text
+entity label set
+relation label set
+span locatability
+```
+
+### 9.2 软约束
+
+```text
+head_type-relation-tail_type prior
+trigger words
+train-derived empirical frequency
+```
+
+### 9.3 schema status
+
+`schema.py` 推荐提供：
+
+```python
+get_schema_status(head_type, relation, tail_type, schema)
+```
+
+返回：
+
+```text
+core / observed / rare / prior / label_only / unseen / invalid_entity / invalid_relation
+```
+
+处理策略：
+
+| status | 策略 |
+|---|---|
+| `core` | 强 positive prior |
+| `observed` | train 中观察到，正常保留 |
+| `rare` | train 中低频观察到，保留但低权重 |
+| `prior` | domain prior，需文本支持 |
+| `label_only` | 候选级状态，不直接作为 positive |
+| `unseen` | 非 gold 时可转 hard negative |
+| `invalid_entity` | 标签非法，丢弃或 hard negative |
+| `invalid_relation` | 关系标签非法，丢弃或 hard negative |
+
+### 9.4 防止泄漏
+
+正式实验中，empirical relation patterns 只能从 train split 推导：
+
+```text
+train -> schema frequency
+val/test -> evaluation only
+```
+
+不要用 val/test 统计关系组合频率。
+
+---
+
+## 10. Multi-sample / Multi-teacher 的新定位
+
+当前主线不依赖多教师。
+
+### 10.1 推荐：multi_sample
+
+同一个强 teacher，多温度采样：
+
+```yaml
+multi_sample:
+  name_prefix: deepseek_v32_sample
+  model: deepseek-ai/DeepSeek-V3.2
+  temperatures: [0.2, 0.6, 1.0]
+```
+
+用途：
+
+```text
+生成多个 evidence variants
+检查 evidence 是否稳定
+过滤 hallucinated / ungrounded evidence
+为 optional contrastive 生成多样 positive rationales
+```
+
+### 10.2 暂不推荐主打 multi_teacher
+
+真正 multi_teacher 应该是不同模型或 provider：
+
+```text
+DeepSeek-V3.2
+Qwen3-235B-A22B-Instruct
+Kimi-K2-Instruct
+```
+
+但多教师可能引入 rationale conflict 和高资源成本。当前阶段建议：
+
+```text
+主实验：single_teacher or multi_sample
+补充实验：true multi_teacher
+```
+
+论文表述上，不要把“同一模型不同温度”称为 multi-teacher，应称为：
+
+```text
+multi-sample teacher aggregation
+```
+
+---
+
+## 11. 增强数据字段
+
+推荐 clean trainable 格式：
+
+```json
+{
+  "id": "sample_001_re",
+  "text": "...",
+  "task_type": "re",
+  "gold_entities": [],
+  "gold_relations": [],
+  "target_entities": [],
+  "target_relations": [],
+  "evidence_target": "...",
+  "verify_examples": [],
+  "contrastive_candidates": [],
+  "is_hard_negative": false,
+  "sample_weight": 1.0,
+  "evidence_weight": 1.0,
+  "verify_weight": 1.0,
+  "contrastive_weight": 1.0,
+  "teacher_mode": "multi_sample",
+  "quality_report": {}
+}
+```
+
+Legacy 兼容格式可保留：
 
 ```json
 {
   "text": "...",
   "task_type": "re",
-  "is_consistent": true,
-  "is_hard_negative": false,
   "purified_evidence": "...",
   "purified_entities": [],
   "purified_relations": [],
@@ -394,94 +646,167 @@ task_type=re  -> target: relations only if pipeline_re=true
 }
 ```
 
-hard negative 样本：
+---
 
-```json
-{
-  "text": "...",
-  "task_type": "re",
-  "is_hard_negative": true,
-  "verify_input": "...",
-  "verify_target": "[SUPPORTED] No ...",
-  "negative_type": "schema_valid_unsupported"
-}
+## 12. Training Objectives
+
+### 12.1 Total loss
+
+```text
+L = L_predict
+  + λ_evd L_evidence
+  + λ_ver L_verify
+  + λ_ctr L_contrastive
+```
+
+### 12.2 Predict loss
+
+Gold-only supervision:
+
+```text
+predict_ner: text -> gold entities
+predict_re: text + entities -> gold relations
+```
+
+### 12.3 Evidence loss
+
+Teacher-generated structured evidence for gold labels only:
+
+```text
+explain_ner: text + gold entity -> entity evidence
+explain_re: text + gold relation -> relation evidence
+```
+
+### 12.4 Verification loss
+
+Candidate-level Yes/No supervision:
+
+```text
+verify_ner: text + entity candidate -> SUPPORTED Yes/No
+verify_re:  text + relation candidate -> SUPPORTED Yes/No
+```
+
+### 12.5 Contrastive loss
+
+Positive evidence vs negative candidate/rationale:
+
+```text
+L_ctr = mean(max(0, margin + loss_pos - loss_neg))
+```
+
+### 12.6 Suggested weights
+
+Conservative starting point:
+
+```yaml
+ner_alpha: 0.85
+ner_beta: 0.10
+ner_gamma: 0.05
+
+re_alpha: 0.60
+re_beta: 0.20
+re_gamma: 0.10
+
+contrastive_enabled: true
+contrastive_lambda: 0.10
+contrastive_margin: 0.5
+```
+
+If evidence quality is unstable:
+
+```yaml
+ner_beta: 0.05
+re_beta: 0.10
+```
+
+If contrastive implementation is not mature:
+
+```yaml
+contrastive_enabled: false
 ```
 
 ---
 
-## 9. Loss 设计
-
-### 9.1 NER
-
-NER 以主任务预测为主：
+## 13. Repository Structure
 
 ```text
-L_NER = 0.85 * L_pred + 0.10 * L_evidence + 0.05 * L_verify
+SPRD/
+├── configs/
+│   ├── schema.yaml
+│   ├── teachers.yaml
+│   ├── qwen1.5b_sprd.yaml
+│   ├── qwen7b_sprd_lora_a100x4.yaml
+│   ├── ds_zero2_sprd.json
+│   └── ds_zero3_sprd.json
+├── dataset/
+│   ├── train.json
+│   ├── val.json
+│   └── test.json
+├── prompts/
+│   ├── __init__.py
+│   └── schema_evidence.py
+├── scripts/
+│   ├── 00_setup_env.sh
+│   ├── 01_augment_sprd.sh
+│   ├── 02_train_sprd_multigpu.sh
+│   ├── 03_evaluate_sprd.sh
+│   ├── 04_evaluate_sprd_oracle_re.sh
+│   └── 05_run_full_sprd.sh
+└── src/
+    ├── augment_sprd.py
+    ├── teacher_clients.py
+    ├── purification.py
+    ├── schema.py
+    ├── data_loader.py
+    ├── model_utils.py
+    ├── train.py
+    ├── evaluate.py
+    └── metrics.py
 ```
 
-### 9.2 RE
+### 13.1 Key files
 
-RE 更依赖 evidence、verification 和 contrastive：
-
-```text
-L_RE = 0.60 * L_pred
-     + 0.20 * L_evidence
-     + 0.10 * L_verify
-     + 0.15 * L_contrastive
-```
-
-### 9.3 hard negative 隔离
-
-```text
-is_hard_negative=True
-  -> 不进入 predict/explain/forward
-  -> 只进入 verify / candidate contrastive
-```
-
-### 9.4 Candidate-level contrastive
-
-```text
-L_cand = mean(max(0, margin + loss_pos - loss_neg))
-```
+| 文件 | 职责 |
+|---|---|
+| `src/augment_sprd.py` | 生成 gold-conditioned evidence、verification、negatives、contrastive pairs |
+| `src/teacher_clients.py` | OpenAI-compatible teacher API client，支持 single/multi_sample/multi_teacher |
+| `src/purification.py` | evidence alignment、quality filtering、candidate cleaning |
+| `src/schema.py` | frequency-aware schema status |
+| `prompts/schema_evidence.py` | evidence / verification / discovery prompts |
+| `src/model_utils.py` | SPRDTrainer、多任务 loss、contrastive loss |
+| `src/train.py` | Qwen CausalLM + LoRA / DeepSpeed 训练 |
+| `src/evaluate.py` | rationale-free NER/RE pipeline evaluation |
+| `src/metrics.py` | NER/RE micro-F1、per-type F1 |
 
 ---
 
-## 10. 环境安装
-
-### 10.1 Conda 环境
+## 14. Environment
 
 ```bash
 conda create -n sprd python=3.10 -y
 conda activate sprd
 ```
 
-### 10.2 PyTorch
-
-根据 CUDA 版本安装。CUDA 12.4 示例：
+Install PyTorch according to your CUDA version. Example for CUDA 12.4:
 
 ```bash
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 ```
 
-### 10.3 Python 依赖
+Install dependencies:
 
 ```bash
 pip install transformers datasets peft accelerate sentencepiece protobuf openai pyyaml tqdm numpy pandas scikit-learn
-```
-
-如果使用 DeepSpeed：
-
-```bash
 pip install deepspeed
 ```
 
-如果使用 FlashAttention：
+FlashAttention is optional:
 
 ```bash
 pip install flash-attn --no-build-isolation
 ```
 
-只有在环境确实支持时，才在 config 中启用：
+Only enable it when your environment supports it:
 
 ```yaml
 attn_implementation: flash_attention_2
@@ -489,462 +814,192 @@ attn_implementation: flash_attention_2
 
 ---
 
-## 11. 配置文件
+## 15. Teacher Configuration
 
-### 11.1 `configs/schema.yaml`
+### 15.1 Do not commit API keys
 
-schema 采用 frequency-aware policy：
-
-```yaml
-schema_policy:
-  use_frequency_schema: true
-  allowed_patterns_are_hard: false
-  keep_rare_patterns: true
-  gold_override_schema: true
-  core_coverage: 0.95
-  min_core_count: 5
-  prompt_top_k: 10
-```
-
-实体类型和关系类型仍在 YAML 中定义。`allowed_patterns` 是 domain prior，不是 exhaustive hard whitelist。
-
-正式实验时，relation pattern 频率应只从 `train.json` 推导，避免使用 val/test 分布造成泄漏。
-
-### 11.2 `configs/teachers.yaml`
-
-不要把 API key 写进 YAML。使用环境变量：
+Prefer environment variables:
 
 ```bash
 export DEEPSEEK_API_KEY="..."
-export QWEN_API_KEY="..."
-export OPENAI_API_KEY="..."  # optional
 ```
 
-推荐 teacher 配置包含：
+Recommended `configs/teachers.yaml` for current `teacher_clients.py` after adding `api_key_env` support:
 
 ```yaml
+api_key_env: DEEPSEEK_API_KEY
+base_url: https://api.siliconflow.cn/v1
+
+max_tokens: 4096
+timeout: 120
+max_retries: 5
+
+system_prompt: >-
+  You are an expert information extraction annotator in the agricultural and biological domain.
+  Follow the requested schema and output format exactly. Do not add markdown fences,
+  tables, or explanations outside the required tags. Use only evidence grounded in the text.
+
+multi_sample:
+  name_prefix: deepseek_v32_sample
+  model: deepseek-ai/DeepSeek-V3.2
+  temperatures: [0.2, 0.6, 1.0]
+
 teachers:
-  - name: deepseek_v3_low_temp
-    provider: deepseek
-    model: deepseek-v3.2
-    api_key_env: DEEPSEEK_API_KEY
-    base_url: https://api3.wlai.vip/v1
+  - name: deepseek_v32_low
+    model: deepseek-ai/DeepSeek-V3.2
     temperature: 0.2
     enabled: true
 
-  - name: qwen_plus_mid_temp
-    provider: qwen
-    model: qwen-plus
-    api_key_env: QWEN_API_KEY
-    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-    temperature: 0.5
+  - name: deepseek_v32_mid
+    model: deepseek-ai/DeepSeek-V3.2
+    temperature: 0.6
     enabled: true
+
+model: deepseek-ai/DeepSeek-V3.2
+temperature: 0.3
 ```
 
-`multi_teacher` 模式要求至少 2 个可用 teacher。
+If `teacher_clients.py` does not support `api_key_env`, either add support or use a local uncommitted config with `api_key`.
 
-`multi_sample` 模式可以使用同一个 provider 的多温度采样：
+### 15.2 Recommended generation mode
 
-```yaml
-sample_temperatures: [0.2, 0.6, 1.0]
+Current recommended mode:
+
+```bash
+MODE=multi_sample
 ```
 
-### 11.3 推荐训练配置
-
-当前仓库里可直接使用的训练配置包括：
-
-- `configs/qwen1.5b_sprd.yaml`：1.5B LoRA，适合本机快速验证流程
-- `configs/llama3b_p100_sprd.yaml`：3B LoRA，适合 P100 环境
-- `configs/qwen7b_sprd_lora_a100x4.yaml`：7B LoRA，适合 A100 x4
-- `configs/qwen7b_sprd_fullft_a100x4.yaml`：7B 全参训练，适合 A100 x4
-
-推荐核心字段：
-
-```yaml
-model_type: causal
-dataset_dir: dataset
-augmented_path: dataset/train_sprd_augmented.json
-sprd_enabled: true
-pipeline_re: true
-
-use_lora: true
-lora_r: 16
-lora_alpha: 32
-lora_dropout: 0.05
-lora_target_modules: q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj
-
-use_deepspeed: true
-deepspeed_config: configs/ds_zero2_sprd.json
-
-gradient_checkpointing: true
-per_device_train_batch_size: 1
-per_device_eval_batch_size: 1
-gradient_accumulation_steps: 8
-
-ner_alpha: 0.85
-ner_beta: 0.10
-ner_gamma: 0.05
-re_alpha: 0.60
-re_beta: 0.20
-re_gamma: 0.10
-
-contrastive_enabled: true
-contrastive_lambda: 0.15
-contrastive_margin: 0.5
-contrastive_temperature: 1.5
-contrastive_sample_interval: 500
-
-schema_config_path: configs/schema.yaml
-```
-
-### 11.4 DeepSpeed 配置
-
-默认推荐：
-
-```yaml
-deepspeed_config: configs/ds_zero2_sprd.json
-```
-
-如果显存不足，再切换：
-
-```yaml
-deepspeed_config: configs/ds_zero3_sprd.json
-```
-
-ZeRO-2 一般更快；ZeRO-3 更省显存但更慢。
+Use true `multi_teacher` only when you have genuinely different teacher models/providers.
 
 ---
 
-## 12. 启动命令
+## 16. Run Pipeline
 
-以下命令按当前仓库脚本整理，保留能直接跑通的主流程。
-
-### 12.1 环境准备
-
-```bash
-conda create -n sprd python=3.10 -y
-conda activate sprd
-pip install -r requirements.txt
-```
-
-如果 `requirements.txt` 不完整，再补：
-
-```bash
-pip install deepspeed
-```
-
-### 12.2 初始化环境变量
+### 16.1 Setup
 
 ```bash
 source scripts/00_setup_env.sh
 ```
 
-### 12.3 生成增强数据
-
-多教师模式：
-
-```bash
-export DEEPSEEK_API_KEY="..."
-export QWEN_API_KEY="..."
-
-MODE=multi_teacher \
-DATASET_PATH=dataset/train.json \
-OUTPUT_PATH=dataset/train_sprd_augmented.json \
-SCHEMA_CONFIG=configs/schema.yaml \
-TEACHERS_CONFIG=configs/teachers.yaml \
-bash scripts/01_augment_sprd.sh
-```
-
-如果只有一个 teacher，可用单教师模式做调试：
+### 16.2 Generate augmented supervision
 
 ```bash
 export DEEPSEEK_API_KEY="..."
 
-MODE=single_teacher \
-MODEL=deepseek-v3.2 \
-BASE_URL=https://api3.wlai.vip/v1 \
-DATASET_PATH=dataset/train.json \
-OUTPUT_PATH=dataset/train_sprd_augmented.json \
-SCHEMA_CONFIG=configs/schema.yaml \
-bash scripts/01_augment_sprd.sh
+MODE=multi_sample DATASET_PATH=dataset/train.json OUTPUT_PATH=dataset/train_sprd_augmented_clean.json SCHEMA_CONFIG=configs/schema.yaml TEACHERS_CONFIG=configs/teachers.yaml bash scripts/01_augment_sprd.sh
 ```
 
-### 12.4 训练
-
-本机快速验证推荐 1.5B：
+Single-teacher debug:
 
 ```bash
-NUM_GPUS=1 \
-USE_TORCHRUN=false \
-CONFIG_PATH=configs/qwen1.5b_sprd.yaml \
-bash scripts/02_train_sprd_multigpu.sh
+MODE=single_teacher DATASET_PATH=dataset/train.json OUTPUT_PATH=dataset/train_sprd_debug.json SCHEMA_CONFIG=configs/schema.yaml TEACHERS_CONFIG=configs/teachers.yaml bash scripts/01_augment_sprd.sh
 ```
 
-P100 环境可用 3B：
+### 16.3 Train
+
+Fast local check:
 
 ```bash
-NUM_GPUS=1 \
-USE_TORCHRUN=false \
-CONFIG_PATH=configs/llama3b_p100_sprd.yaml \
-bash scripts/02_train_sprd_multigpu.sh
+NUM_GPUS=1 USE_TORCHRUN=false CONFIG_PATH=configs/qwen1.5b_sprd.yaml bash scripts/02_train_sprd_multigpu.sh
 ```
 
-A100 x4 训练 7B LoRA：
+A100 x4 7B LoRA:
 
 ```bash
-NUM_GPUS=4 \
-CONFIG_PATH=configs/qwen7b_sprd_lora_a100x4.yaml \
-bash scripts/02_train_sprd_multigpu.sh
+NUM_GPUS=4 CONFIG_PATH=configs/qwen7b_sprd_lora_a100x4.yaml AUGMENTED_PATH=dataset/train_sprd_augmented_clean.json OUTPUT_DIR=outputs/qwen7b_sprd_ms_seed42 bash scripts/02_train_sprd_multigpu.sh
 ```
 
-如果要覆盖增强数据或输出目录：
+### 16.4 Evaluate
+
+Official pipeline evaluation:
 
 ```bash
-NUM_GPUS=4 \
-CONFIG_PATH=configs/qwen7b_sprd_lora_a100x4.yaml \
-AUGMENTED_PATH=dataset/train_sprd_augmented.json \
-OUTPUT_DIR=outputs/qwen7b_sprd_run1 \
-bash scripts/02_train_sprd_multigpu.sh
+MODEL_PATH=outputs/qwen7b_sprd_ms_seed42/final DATASET_PATH=dataset/test.json bash scripts/03_evaluate_sprd.sh
 ```
 
-### 12.5 评估
-
-正式评估：
+Oracle RE diagnostic:
 
 ```bash
-MODEL_PATH=outputs/qwen1.5b_sprd_train_v1/final \
-DATASET_PATH=dataset/test.json \
-bash scripts/03_evaluate_sprd.sh
-```
-
-如果训练时改了 `output_dir`，这里同步改成对应的 `final` 目录。
-
-Oracle RE 调试：
-
-```bash
-MODEL_PATH=outputs/qwen1.5b_sprd_train_v1/final \
-bash scripts/04_evaluate_sprd_oracle_re.sh
-```
-
-### 12.6 一键完整流程
-
-```bash
-RUN_AUGMENT=true \
-RUN_TRAIN=true \
-RUN_EVAL=true \
-NUM_GPUS=1 \
-CONFIG_PATH=configs/qwen1.5b_sprd.yaml \
-OUTPUT_DIR=outputs/qwen1.5b_sprd_train_v1 \
-bash scripts/05_run_full_sprd.sh
-```
-
-如果增强数据已经存在：
-
-```bash
-RUN_AUGMENT=false \
-NUM_GPUS=1 \
-CONFIG_PATH=configs/qwen1.5b_sprd.yaml \
-OUTPUT_DIR=outputs/qwen1.5b_sprd_train_v1 \
-bash scripts/05_run_full_sprd.sh
+MODEL_PATH=outputs/qwen7b_sprd_ms_seed42/final DATASET_PATH=dataset/test.json bash scripts/04_evaluate_sprd_oracle_re.sh
 ```
 
 ---
 
-## 13. `scripts/00_setup_env.sh`
+## 17. Evaluation Protocol
 
-公共环境脚本，被其他脚本 `source`。
-
-### 13.1 作用
-
-设置：
-
-```bash
-PROJECT_ROOT
-PYTHONPATH
-TOKENIZERS_PARALLELISM=false
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-NCCL_ASYNC_ERROR_HANDLING=1
-NCCL_DEBUG=WARN
-NCCL_IB_DISABLE=1
-```
-
-### 13.2 何时修改
-
-如果你在 InfiniBand 多机集群上训练，可能需要：
-
-```bash
-export NCCL_IB_DISABLE=0
-```
-
-如果是普通单机多卡工作站，保持默认 `NCCL_IB_DISABLE=1` 更稳。
-
-### 13.3 手动使用
-
-```bash
-source scripts/00_setup_env.sh
-```
-
----
-
-## 14. 训练与评估脚本说明
-
-### 14.1 `scripts/01_augment_sprd.sh`
-
-数据增强脚本，内部调用：
-
-```bash
-python src/augment_sprd.py
-```
-
-支持三种模式：`multi_teacher`、`multi_sample`、`single_teacher`。
-
-### 14.2 `scripts/02_train_sprd_multigpu.sh`
-
-训练脚本，内部根据 `NUM_GPUS` 和 `USE_TORCHRUN` 自动选择：
-
-```bash
-python src/train.py --config <config>
-```
-
-或：
-
-```bash
-torchrun ... src/train.py --config <config>
-```
-
-### 14.3 `scripts/03_evaluate_sprd.sh`
-
-正式评估脚本，内部调用：
-
-```bash
-python src/evaluate.py
-```
-
-默认是 Pipeline RE：先预测 NER，再基于预测实体预测 RE。
-
-### 14.4 `scripts/04_evaluate_sprd_oracle_re.sh`
-
-Oracle RE 调试脚本，使用 gold entities 作为 RE 输入，用来分析 NER 误差传播。
-
-### 14.5 `scripts/05_run_full_sprd.sh`
-
-一键流程脚本，按需串联：
+Formal evaluation must be rationale-free:
 
 ```text
-augment -> train -> evaluate
+1. predict_ner(text)
+2. predict_re(text + predicted_entities)
+3. compute NER/RE micro-F1 and per-type F1
 ```
+
+Oracle RE is diagnostic only:
+
+```text
+predict_re(text + gold_entities)
+```
+
+Do not report Oracle RE as the main pipeline score.
 
 ---
 
-## 15. 推荐完整运行顺序
+## 18. Debug Checklist
 
-### 15.1 设置 API key
+### 18.1 `SPRD enabled but augmented_path not found`
 
-```bash
-export DEEPSEEK_API_KEY="..."
-export QWEN_API_KEY="..."
-```
-
-### 15.2 生成增强数据
-
-```bash
-MODE=multi_teacher \
-DATASET_PATH=dataset/train.json \
-OUTPUT_PATH=dataset/train_sprd_augmented.json \
-SCHEMA_CONFIG=configs/schema.yaml \
-TEACHERS_CONFIG=configs/teachers.yaml \
-bash scripts/01_augment_sprd.sh
-```
-
-### 15.3 训练
-
-```bash
-NUM_GPUS=1 \
-USE_TORCHRUN=false \
-CONFIG_PATH=configs/qwen1.5b_sprd.yaml \
-bash scripts/02_train_sprd_multigpu.sh
-```
-
-### 15.4 正式评估
-
-```bash
-MODEL_PATH=outputs/qwen1.5b_sprd_train_v1/final \
-DATASET_PATH=dataset/test.json \
-bash scripts/03_evaluate_sprd.sh
-```
-
-### 15.5 Oracle RE 分析
-
-```bash
-MODEL_PATH=outputs/qwen1.5b_sprd_train_v1/final \
-bash scripts/04_evaluate_sprd_oracle_re.sh
-```
-
----
-
-## 16. Debug Checklist
-
-### 20.1 import 报错
-
-检查：
-
-```bash
-export PYTHONPATH=$(pwd)/src:$(pwd):$PYTHONPATH
-```
-
-或者运行：
-
-```bash
-source scripts/00_setup_env.sh
-```
-
-### 20.2 `from prompts import ...` 报错
-
-确认 `prompts/__init__.py` 包含：
-
-```python
-from .schema_evidence import (
-    SCHEMA_EVIDENCE_PROMPTS,
-    VERIFICATION_PROMPTS,
-    HARD_NEGATIVE_SCHEMA_PROMPTS,
-    CANDIDATE_DISCOVERY_PROMPTS,
-    format_relation_schema,
-    format_entity_types,
-)
-```
-
-### 20.3 `SPRD enabled but augmented_path not found`
-
-先运行增强：
+Run augmentation first:
 
 ```bash
 bash scripts/01_augment_sprd.sh
 ```
 
-或在配置中设置正确路径：
+or set:
 
 ```yaml
-augmented_path: dataset/train_sprd_augmented.json
+augmented_path: dataset/train_sprd_augmented_clean.json
 ```
 
-### 20.4 multi_teacher 只加载到 1 个 teacher
+### 18.2 teacher config loads only one teacher
 
-检查环境变量：
+For `multi_sample`, check:
 
-```bash
-echo $DEEPSEEK_API_KEY
-echo $QWEN_API_KEY
+```yaml
+multi_sample:
+  model: deepseek-ai/DeepSeek-V3.2
+  temperatures: [0.2, 0.6, 1.0]
 ```
 
-`multi_teacher` 模式至少需要 2 个可用 teacher。只有一个 provider 时，使用：
+For `multi_teacher`, at least two enabled teacher entries are required.
 
-```bash
-MODE=multi_sample bash scripts/01_augment_sprd.sh
+### 18.3 evidence quality is poor
+
+Check:
+
+```text
+- evidence_span 是否能在 text 中 exact match
+- relation evidence 是否包含 head/tail
+- teacher 是否新增/删除/改写 gold item
+- BM 是否过度抽取 LD/PCA/clustering/phylogeny
+- label_only 是否被错误当作 positive
 ```
 
-### 20.5 CUDA OOM
+### 18.4 RE F1 很低
 
-依次尝试：
+Check:
+
+```text
+- pipeline_re 是否使用 predicted entities
+- RE input 是否包含足够 entity context
+- relation parser 是否解析 [H]/[R]/[O]
+- 负样本是否混入 predict_re CE
+- schema_valid_but_unsupported 是否太多
+```
+
+### 18.5 CUDA OOM
+
+Try:
 
 ```yaml
 per_device_train_batch_size: 1
@@ -953,164 +1008,132 @@ gradient_checkpointing: true
 deepspeed_config: configs/ds_zero3_sprd.json
 ```
 
-也可以降低：
+Also reduce:
 
 ```yaml
 max_input_length: 1024
 max_output_length: 384
 ```
 
-### 20.6 多卡卡住
+---
 
-尝试：
+## 19. Ablation Plan
 
-```bash
-export NCCL_DEBUG=INFO
-export NCCL_IB_DISABLE=1
-```
+Recommended ablations:
 
-如果是多机 InfiniBand 集群，可能需要：
+| 实验 | 设置 |
+|---|---|
+| Vanilla LoRA | `sprd_enabled=false` |
+| Gold + Evidence | `L_predict + L_evidence` |
+| Gold + Evidence + Verify | add `verify_examples` |
+| + Rule Negatives | add rule-based hard negatives |
+| + Student Negatives | add self-adversarial negatives |
+| + Contrastive | add candidate/rationale contrastive |
+| No schema | remove schema-aware filtering |
+| No reverse verification | remove `verify_*` |
+| No student negatives | only rule negatives |
+| multi_sample vs single | compare evidence stability |
+| pipeline RE vs oracle RE | error propagation analysis |
 
-```bash
-export NCCL_IB_DISABLE=0
-```
-
-### 20.7 评估结果很低
-
-检查 `test_predictions.json`：
-
-```bash
-python - <<'PY'
-import json
-p="outputs/qwen7b_sprd/test_predictions.json"
-data=json.load(open(p, encoding="utf-8"))
-for x in data["predictions"][:5]:
-    print("TASK:", x["task_type"])
-    print("INPUT:", x["input"][:200])
-    print("PRED:", x["prediction"])
-    print("GOLD:", x["gold"])
-    print()
-PY
-```
-
-重点看：
-
-```text
-- 是否输出了 evidence 而不是 [E]/[H] 格式
-- CausalLM 是否裁掉了 prompt tokens
-- pipeline_re 是否使用了 predicted entities
-- tokenizer padding_side 是否为 left
-```
+Do not present same-model multi-temperature sampling as true multi-teacher.
 
 ---
 
-## 21. 实验记录建议
+## 20. Experiment Logging
 
-每次实验建议记录：
+Record every run:
 
 ```text
 commit hash
-schema.yaml 版本
-teachers.yaml 版本
-augment mode: single_teacher / multi_sample / multi_teacher
-teacher models and temperatures
-num augmented samples
-num hard negatives
-num verify examples
-num contrastive pairs
-qwen7b_sprd.yaml
+schema.yaml version
+schema_evidence.py version
+teachers.yaml version
+teacher mode: single_teacher / multi_sample / multi_teacher
+teacher model and temperatures
+number of raw samples
+number of augmented task records
+number of evidence targets
+number of verify examples
+number of hard negatives
+number of contrastive pairs
+student model
+LoRA config
 DeepSpeed config
-GPU 数量和型号
+GPU type/count
 test_results.json
 test_predictions.json
 ```
 
-建议输出目录命名：
+Suggested output names:
 
 ```text
 outputs/
-├── qwen7b_sprd_mt_ds2_seed42/
-├── qwen7b_sprd_ms_ds2_seed42/
-├── qwen7b_sprd_no_contrastive_seed42/
-└── qwen7b_sprd_oracle_debug/
+├── qwen7b_gold_only_seed42/
+├── qwen7b_gold_evidence_seed42/
+├── qwen7b_reverse_verify_seed42/
+├── qwen7b_self_adv_ctr_seed42/
+└── qwen7b_oracle_re_debug/
 ```
 
 ---
 
-## 22. Ablation 建议
+## 21. Paper Description
 
-| 实验 | 设置 |
-|---|---|
-| Vanilla Qwen LoRA | `sprd_enabled=false`, `augmented_path=null` |
-| + Module A | 只使用 `purified_evidence`，不加入 verify/contrastive |
-| + Module A+B | 加入 `verify_examples` |
-| + Module A+B+C | 使用 multi_teacher purification |
-| + Module A+B+C+D | 加入 hard negatives + candidate contrastive |
-| No candidate contrastive | `contrastive_enabled=false` 或 `contrastive_lambda=0` |
-| Multi-sample vs Multi-teacher | `MODE=multi_sample` vs `MODE=multi_teacher` |
-| ZeRO-2 vs ZeRO-3 | `ds_zero2_sprd.json` vs `ds_zero3_sprd.json` |
-
----
-
-## 23. 论文/报告中推荐表述
-
-SPRD 的核心贡献可以写成：
+Recommended method description:
 
 ```text
-We propose Schema-aware Purified Rationale Distillation (SPRD), which converts generic rationales into structured IE evidence, verifies candidate annotations discriminatively, purifies multi-teacher evidence with frequency-aware schema priors, and trains the student with task-specific prediction/evidence/verification losses plus candidate-level contrastive learning.
+We propose SPRD, a schema-guided stepwise, reverse, and contrastive distillation framework for low-resource agricultural information extraction. Instead of asking teacher models to relabel annotated data, SPRD conditions teacher generation on gold annotations and distills IE-specific structured evidence. It further trains the student with reverse candidate verification and contrastive negative learning, where hard negatives are constructed from schema-aware perturbations, student self-adversarial predictions, and optional teacher-discovery false positives. At inference time, SPRD performs rationale-free NER followed by pipeline RE.
 ```
 
-方法要点：
+Key contributions:
 
 ```text
-1. IE-specific evidence instead of generic CoT.
-2. Discriminative candidate verification.
-3. Frequency-aware schema purification with gold override.
-4. Hard-negative isolation from main CE supervision.
-5. Candidate-level pairwise contrastive learning for RE.
-6. Rationale-free inference.
+1. Gold-conditioned IE-specific evidence instead of generic CoT or teacher relabeling.
+2. Reverse candidate verification for NER/RE.
+3. Schema-aware hard negative construction with gold override.
+4. Student self-adversarial negative mining inspired by contrastive rationale distillation.
+5. Candidate/rationale-level contrastive learning.
+6. Rationale-free pipeline inference.
 ```
 
 ---
 
-## 24. 当前不再推荐的旧内容
+## 22. Legacy Content
 
-以下旧内容已经不再作为 README 主线：
+The following are no longer the mainline design:
 
 ```text
-- 旧版 DistillVeri 结果表
-- T5-large 作为完整 SPRD 主模型
-- Pipeline RE 使用 gold entities 作为正式评估
-- allowed_patterns 作为 exhaustive hard whitelist
-- hard negatives 混入 predict/explain 主任务
-- 单教师静默退化为 multi_teacher
+- teacher-generated labels replacing gold labels
+- multi-teacher label aggregation as the core method
+- hard negatives mixed into predict/explain CE
+- allowed_patterns as exhaustive hard whitelist
+- pipeline RE using gold entities as formal evaluation
+- generic CoT as rationale target
 ```
 
-如需保留旧实验，请单独放到：
+If needed, keep old experiments in:
 
 ```text
 docs/legacy_results.md
 ```
 
-不要放在主 README 中，以免和当前 SPRD 实现混淆。
-
 ---
 
-## 25. 引用
+## 23. Citation Placeholder
 
 ```bibtex
 @article{sprd,
-  title={SPRD: Schema-aware Purified Rationale Distillation for Low-resource Agricultural Information Extraction},
+  title={SPRD: Schema-guided Stepwise, Reverse, and Contrastive Distillation for Low-resource Agricultural Information Extraction},
   author={},
   year={2026}
 }
 ```
 
-相关工作：
+Related work:
 
 ```text
-Distilling Step-by-Step: label + rationale multi-task distillation
-RevThink: backward/verification-style reasoning
-Knowledge Purification: multi-teacher rationale purification
+Distilling Step-by-Step: rationale as intermediate supervision
+RevThink: backward/reverse reasoning as auxiliary training
 QCRD: quality-guided contrastive rationale distillation
+Knowledge Purification: optional multi-teacher rationale conflict mitigation
 ```
