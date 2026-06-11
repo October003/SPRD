@@ -41,7 +41,14 @@ rng_state*.pth
 
 # Generated experiment artifacts, processed data, checkpoints, merged models,
 # logs, and evaluation outputs. Keep results summarized in README instead.
-artifacts/
+# Exception: keep the latest MIMO evidence file needed to rebuild E4/E5 data.
+artifacts/*
+!artifacts/processed_data/
+artifacts/processed_data/*
+!artifacts/processed_data/evidence_v2/
+artifacts/processed_data/evidence_v2/*
+!artifacts/processed_data/evidence_v2/mimo_v25_pro_aux_v3_full.jsonl
+!artifacts/processed_data/evidence_v2/mimo_v25_pro_aux_v3_full.jsonl.report.json
 
 # Dataset library caches
 .cache/

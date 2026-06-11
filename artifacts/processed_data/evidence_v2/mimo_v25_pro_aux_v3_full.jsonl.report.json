@@ -1,0 +1,32 @@
+{
+  "prompt_path": "artifacts/processed_data/evidence_v2/train_aux_supervision_v3_review_edkg_prompts.jsonl",
+  "output_path": "artifacts/processed_data/evidence_v2/mimo_v25_pro_aux_v3_full.jsonl",
+  "teacher_model": "mimo-v2.5-pro",
+  "selected_records": 3334,
+  "written_records": 3334,
+  "status_counts": {
+    "accepted": 3265,
+    "rejected": 69
+  },
+  "task_counts": {
+    "entity_evidence_v2": 989,
+    "relation_evidence_v2": 2345
+  },
+  "relation_counts": {
+    "AFF": 692,
+    "CON": 453,
+    "HAS": 343,
+    "LOI": 664,
+    "OCI": 68,
+    "USE": 125
+  },
+  "diagnostic_counts": {
+    "weak_relation_trigger": 33,
+    "tail_text_changed": 16,
+    "relation_trigger_not_in_passage": 13,
+    "head_text_changed": 4,
+    "missing_required_tags": 3,
+    "relation_evidence_passage_not_in_text": 2
+  },
+  "accepted_rate": 0.979304
+}
