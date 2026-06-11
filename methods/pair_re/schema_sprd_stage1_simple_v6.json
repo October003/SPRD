@@ -1,0 +1,24 @@
+{
+  "entity_types": {
+    "CROP": "作物、物种或作物类别，如 foxtail millet、maize、rice。",
+    "VAR": "品种、材料、种质、品系、群体或亲本，如 晋谷21号、Yugu 1、RIL population。",
+    "TRT": "性状、表型、农艺指标、品质或抗性，如 plant height、grain yield、drought tolerance。",
+    "GST": "生长阶段或发育时期，如 seedling stage、flowering stage。",
+    "GENE": "基因、等位基因、转录因子或基因家族名称。",
+    "QTL": "QTL、数量性状位点或显式标注为 locus 的性状区间。",
+    "MRK": "分子标记、SNP、SSR、InDel 或 marker haplotype。",
+    "CHR": "染色体、连锁群或染色体区域，如 Chr1、chromosome 3。",
+    "BM": "育种方法、遗传定位方法、关联分析方法、分子辅助选择方法或明确作为方法出现的统计/实验分析。",
+    "CROSS": "明确杂交组合、亲本组合或组合公式，如 A×B。",
+    "ABS": "非生物胁迫或环境处理，如 drought stress、salt stress、NaCl。",
+    "BIS": "生物胁迫、病虫害或病原，如 rust disease、aphid、blast。"
+  },
+  "relation_types": {
+    "CON": "包含、属于、别名、类别、来源或等价关系。",
+    "USE": "使用、采用或通过某方法、材料、标记、基因或 QTL。",
+    "HAS": "具有、表现或携带某性状、基因、QTL 或属性。",
+    "AFF": "影响、调控、关联、响应或导致。",
+    "OCI": "发生于、观测于或测量于某阶段、条件或上下文。",
+    "LOI": "定位于、连锁于或映射到染色体、区间、QTL、标记或基因。"
+  }
+}

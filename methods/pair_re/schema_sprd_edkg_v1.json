@@ -1,0 +1,96 @@
+{
+  "entity_types": {
+    "CROP": {
+      "definition": "Crop, plant species, or crop category. Includes target crop species in agronomic or genetic studies.",
+      "boundary_notes": ["Prefer the explicit species/crop phrase.", "Model plants such as Arabidopsis require a project-level decision before treating them as CROP."]
+    },
+    "VAR": {
+      "definition": "Variety, cultivar, accession, germplasm, line, population, material, or parent.",
+      "boundary_notes": ["Population and material names are allowed.", "Avoid generic words such as genotypes unless no specific material name is available."]
+    },
+    "TRT": {
+      "definition": "Trait, phenotype, agronomic indicator, quality indicator, resistance, tolerance, or measured biological response.",
+      "boundary_notes": ["Use complete trait phrases, e.g. salt tolerance rather than Salt-tolerant.", "Do not label chemicals or hormones as TRT unless the schema explicitly treats them as measured traits."]
+    },
+    "GST": {
+      "definition": "Growth, developmental, experimental, or breeding stage.",
+      "boundary_notes": ["Use complete stage phrases.", "Breeding generations such as BC1F6 are allowed only when the task treats them as stages."]
+    },
+    "GENE": {
+      "definition": "Gene, allele, transcription factor, gene family, or gene product name.",
+      "boundary_notes": ["Gene aliases are GENE.", "Biological processes should not be forced into GENE."]
+    },
+    "QTL": {
+      "definition": "QTL, quantitative trait locus, locus, QTN, SDR, or explicitly named trait-associated genomic interval.",
+      "boundary_notes": ["Generic QTL mentions are allowed when the text does not name individual loci."]
+    },
+    "MRK": {
+      "definition": "Molecular marker, SNP, SSR, InDel, marker haplotype, or named marker position.",
+      "boundary_notes": ["Marker positions remain MRK when used as flanking or association markers."]
+    },
+    "CHR": {
+      "definition": "Chromosome, linkage group, chromosome arm, chromosome bin, or named chromosomal region.",
+      "boundary_notes": ["Use explicit chromosome/linkage-group phrases."]
+    },
+    "BM": {
+      "definition": "Breeding method, genetic mapping method, association analysis method, molecular-assisted selection method, transformation method, or explicit analysis method.",
+      "boundary_notes": ["Do not use BM for chemical treatments such as FA/GA3 unless the text names a method.", "Use full method phrases without leading articles."]
+    },
+    "CROSS": {
+      "definition": "Cross combination, parent combination, or hybrid formula.",
+      "boundary_notes": ["Use the full A x B or cross between A and B phrase."]
+    },
+    "ABS": {
+      "definition": "Abiotic stress, environmental treatment, nutrient/ion condition, or stress-related treatment.",
+      "boundary_notes": ["Prefer complete treatment phrases, e.g. 0 mmol/L NaCl rather than 0 mmol/L.", "Normal control conditions should be distinguished from stress conditions in evidence."]
+    },
+    "BIS": {
+      "definition": "Biotic stress, disease, pathogen, pest, race, pathotype, or inoculum.",
+      "boundary_notes": ["Use complete pathogen/race/disease names."]
+    }
+  },
+  "relation_types": {
+    "CON": {
+      "definition": "Containment, membership, alias, category, source, derivation, or equivalence.",
+      "direction": "container/source/full name/category -> member/derived material/alias/instance",
+      "positive_type_signatures": ["CROP->VAR", "CROP->CROP", "GENE->GENE", "TRT->TRT", "CROSS->VAR", "VAR->VAR"],
+      "positive_triggers": ["is", "are", "also known as", "abbreviated as", "derived from", "selected from", "accessions of", "cultivar of"],
+      "negative_contrasts": ["Do not use CON merely because a crop contains a gene unless the task explicitly treats crop-gene containment as CON.", "Do not use CON for method applied to target."]
+    },
+    "USE": {
+      "definition": "A method, tool, marker technology, analysis, population, material, gene, or marker is used to study, detect, map, transform, select, or improve an object.",
+      "direction": "method/tool/material used -> target/object/result",
+      "positive_type_signatures": ["BM->GENE", "BM->MRK", "BM->QTL", "BM->TRT", "BM->BM", "MRK->TRT", "MRK->GENE"],
+      "positive_triggers": ["using", "used", "by", "via", "through", "based on", "detected using", "mapped using", "verified by"],
+      "negative_contrasts": ["If text says QTL was detected using GWAS, prefer GWAS->QTL rather than QTL->GWAS.", "Crop->gene is not USE unless the crop is explicitly used as material/tool."]
+    },
+    "HAS": {
+      "definition": "A crop, variety, material, population, or line has, shows, carries, or exhibits a trait, gene, QTL, resistance, tolerance, or attribute.",
+      "direction": "holder/material/crop -> possessed trait/gene/QTL/attribute",
+      "positive_type_signatures": ["CROP->TRT", "VAR->TRT", "VAR->GENE", "CROP->GENE", "VAR->QTL"],
+      "positive_triggers": ["has", "showed", "exhibited", "possessed", "carried", "with", "tolerant", "resistant", "high", "low"],
+      "negative_contrasts": ["Stress->crop is not HAS; represent tolerance as holder->tolerance trait when possible.", "Source/selection relation between crop and variety is usually CON, not HAS."]
+    },
+    "AFF": {
+      "definition": "An entity affects, regulates, responds to, is associated with, causes, increases, decreases, or changes another entity.",
+      "direction": "factor/regulator/condition/cause -> affected response/target/outcome",
+      "positive_type_signatures": ["GENE->TRT", "ABS->TRT", "ABS->GENE", "TRT->TRT", "GENE->GENE", "QTL->TRT"],
+      "positive_triggers": ["affects", "regulates", "associated with", "correlated with", "increased", "decreased", "induced", "responded to", "confers", "controls"],
+      "negative_contrasts": ["Crop tolerance to stress should usually be holder->tolerance trait HAS, not stress->crop AFF, unless the text explicitly describes the stress affecting the crop."]
+    },
+    "OCI": {
+      "definition": "An event, trait, measurement, stress, or response occurs, is observed, or is measured at a stage, condition, or context.",
+      "direction": "observed entity/event/trait/condition -> stage/context",
+      "positive_type_signatures": ["TRT->GST", "ABS->GST", "BIS->GST", "TRT->ABS"],
+      "positive_triggers": ["during", "at", "under", "in", "stage", "condition", "measured at", "observed at"],
+      "negative_contrasts": ["Do not use OCI for material derived from a cross; that is CON/source.", "The trigger should include the full stage/context phrase, not only during/under."]
+    },
+    "LOI": {
+      "definition": "A locus, marker, QTL, gene, chromosome, interval, or trait association is located, linked, mapped, flanked, or associated in genomic space or genetic mapping.",
+      "direction": "mapped/linked entity -> location, linked marker/gene, interval, or associated trait",
+      "positive_type_signatures": ["QTL->TRT", "QTL->CHR", "QTL->GENE", "MRK->QTL", "MRK->TRT", "GENE->TRT", "GENE->CHR"],
+      "positive_triggers": ["located on", "mapped to", "linked to", "flanked by", "associated with", "identified for", "candidate gene for"],
+      "negative_contrasts": ["If the relation is functional regulation rather than mapping/association, use AFF.", "Keep marker-QTL direction consistent with the chosen task convention."]
+    }
+  }
+}

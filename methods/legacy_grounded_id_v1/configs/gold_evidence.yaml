@@ -1,0 +1,50 @@
+# Stage-2 Grounded-ID V1: Gold + accepted/recovered evidence
+train_path: artifacts/processed_data/legacy_grounded_id_v1/train_stage2_grounded_id_v1.jsonl
+val_path: dataset/val.json
+schema_path: methods/legacy_grounded_id_v1/schema_sprd_simple.json
+training_mode: gold_plus_evidence
+expected_version: stage2_grounded_id_v1
+
+model_name: /data/users/ysj/Code/models/Qwen2.5-1.5B-Instruct
+model_type: causal
+output_dir: artifacts/checkpoints/legacy_grounded_id_v1/stage2_v2_gold_plus_evidence
+trust_remote_code: false
+use_chat_template: true
+
+predict_loss_weight: 1.0
+# Evidence is auxiliary; begin conservatively and tune on val only.
+evidence_loss_weight: 0.3
+ner_loss_weight: 1.0
+re_loss_weight: 1.0
+
+# Prompts include schema and candidates; evidence targets may be longer.
+max_input_length: 2048
+max_output_length: 2048
+generation_max_new_tokens: 512
+generation_num_beams: 1
+
+seed: 42
+num_epochs: 3.0
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 16
+learning_rate: 0.0001
+weight_decay: 0.01
+warmup_ratio: 0.03
+
+bf16: false
+fp16: true
+gradient_checkpointing: true
+dataloader_num_workers: 0
+report_to: none
+
+eval_strategy: epoch
+save_strategy: epoch
+save_total_limit: 2
+
+use_lora: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules: q_proj,k_proj,v_proj,o_proj
+merge_lora_after_train: false

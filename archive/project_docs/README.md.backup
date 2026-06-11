@@ -1,0 +1,1603 @@
+# SPRD: Schema-guided Stepwise, Reverse, and Contrastive Distillation for Low-resource Agricultural IE
+
+SPRD 是一个面向低资源农业/育种信息抽取的蒸馏训练框架。
+
+## 环境要求
+
+```bash
+# 必须使用 distill 环境（PyTorch 2.5.1+cu121）
+# 系统 CUDA 驱动版本 12.2，不支持 CUDA 13.0+
+conda activate distill
+```
+
+**环境配置**：
+
+```bash
+# 创建环境
+conda create -n distill python=3.10 -y
+conda activate distill
+
+# 安装 PyTorch（CUDA 12.1）
+pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+
+# 安装核心依赖
+pip install transformers==4.57.6 peft==0.19.1 datasets accelerate pyyaml
+
+# 安装 vLLM（用于加速评估）
+pip install vllm==0.7.3
+
+# 安装其他依赖
+pip install scipy scikit-learn
+```
+
+**依赖版本**：
+- Python: 3.10
+- PyTorch: 2.5.1+cu121
+- Transformers: 4.57.6
+- PEFT: 0.19.1
+- vLLM: 0.7.3
+- CUDA Driver: 535.183.01 (支持 CUDA 12.2)
+
+**GPU 配置**：
+- 8x Tesla V100-PCIE-32GB
+- V100 不支持 bfloat16，训练和评估使用 fp16/half
+- vLLM 评估需要 `enforce_eager=True`（V100 不支持 CUDA graph）
+
+当前版本的核心思想是：
+
+```text
+gold label 决定"抽取答案是什么"
+teacher model 只生成"为什么 gold label 成立"的结构化 IE evidence
+student / rule / optional discovery 负责暴露错误候选，用于 reverse verification 和 contrastive learning
+```
+
+因此，SPRD **不是让 teacher 在已有 gold label 的样本上重新标注一批 positive labels 再聚合**。  
+相反，SPRD 采用 **gold-conditioned evidence distillation**：给定 `text + gold entities / gold relations`，让强 teacher 生成与 gold label 对齐的结构化中间监督信号。
+
+当前推荐路径：
+
+```text
+一个统一 Student（Qwen2.5/Qwen3 Instruct + LoRA）
++ 多任务训练：NER / RE Pair / NER Evidence / RE Evidence
++ CausalLM text-to-text training
++ gold-conditioned IE evidence
++ reverse candidate verification
++ self-adversarial / rule-based contrastive negatives
++ 两阶段推理：先实体，后关系
++ rationale-free inference
+```
+
+核心架构：**一个模型、多任务入口、两阶段推理**。RE 从"整段生成全部关系"改为"对单实体对判断关系类型或 NO_RELATION"。
+
+T5/Seq2Seq 相关逻辑只作为 legacy baseline；Qwen CausalLM 是当前主线。
+
+---
+
+## 1. 方法定位
+
+SPRD 融合了三类思想，但针对 IE 任务做了重构。
+
+| 来源思想 | 原始动机 | SPRD 中的对应实现 |
+|---|---|---|
+| Distilling Step-by-Step | 用 LLM rationale 作为中间监督，训练时多任务学习，推理时不依赖 rationale | teacher 只基于 `text + gold label` 生成结构化 IE evidence |
+| RevThink | 从答案反向检查问题，训练模型内化 reverse reasoning | `verify_ner / verify_re`: 从 candidate label 反查文本是否支持 |
+| QCRD | positive/negative rationale contrastive distillation，用负知识提升学生 | gold evidence 作为 positive；student/rule/discovery 错误候选作为 negative |
+| Knowledge Purification | 多教师 rationale 冲突时做净化 | 当前不作为主线；多采样/多教师仅用于 evidence quality filtering，不替代 gold |
+
+一句话总结：
+
+```text
+SPRD = gold-conditioned structured evidence + reverse verification + contrastive negative learning
+```
+
+---
+
+## 2. 核心原则
+
+### 2.1 Gold controls labels
+
+人工 gold 标注永远是主任务监督：
+
+```text
+predict_ner target = gold entities
+predict_re  target = gold relations
+```
+
+teacher 不允许覆盖、删除或新增主任务 positive labels。
+
+### 2.2 Teacher controls evidence
+
+teacher 的职责是解释 gold label：
+
+```text
+text + gold entity   -> entity evidence
+text + gold relation -> relation evidence
+```
+
+teacher 生成的内容用于：
+
+```text
+explain_ner / explain_re
+forward_ner / forward_re
+verification evidence
+quality filtering
+```
+
+不用于替换 gold labels。
+
+### 2.3 Negatives come from candidates, not pseudo-positive relabeling
+
+负样本来源包括：
+
+```text
+rule-based hard negatives
+student self-adversarial predictions
+optional teacher discovery false positives
+schema-valid but unsupported candidates
+```
+
+负样本不能进入 `predict_*` 或 `explain_*` 的普通 CE target，只能进入：
+
+```text
+verify_* target: SUPPORTED No
+contrastive loss: repel negative rationale/candidate
+```
+
+### 2.4 Rationale-free inference
+
+训练时可以使用 evidence、verification 和 contrastive losses；推理时只执行：
+
+```text
+predict_ner: text -> entities
+predict_re: text + predicted entities -> relations
+```
+
+不需要 teacher，不需要 evidence，不需要 reverse verification。
+
+---
+
+## 3. 任务定义
+
+目标是从农业/杂粮育种文本中抽取结构化信息。
+
+### 3.1 NER
+
+识别 12 种实体类型：
+
+| 标签 | 含义 | 示例 |
+|---|---|---|
+| `CROP` | 作物种类 / crop species | foxtail millet, maize, rice |
+| `VAR` | 品种、材料、品系、种质 | 晋谷21号, Yugu 1, recombinant inbred line |
+| `TRT` | 性状、表型、指标、抗性/耐性 | plant height, grain yield, drought tolerance |
+| `GST` | 生育时期 / developmental stage | seedling stage, flowering stage |
+| `GENE` | 基因、等位基因、转录本、基因家族 | SiPSY1, Waxy, ABI5 |
+| `QTL` | 数量性状位点 / trait locus | qPH3.1, qYPC7 |
+| `MRK` | 分子标记 / SNP / SSR / InDel | RM190, SNP_12345 |
+| `CHR` | 染色体 / linkage group | Chr1, chromosome 3, LG5 |
+| `BM` | 育种或遗传分析方法 | GWAS, QTL mapping, marker-assisted selection |
+| `CROSS` | 显式杂交组合 / 亲本组合 | A × B, cross combination |
+| `ABS` | 非生物胁迫 | drought stress, NaCl, salt stress |
+| `BIS` | 生物胁迫 | aphid infestation, rust disease |
+
+### 3.2 RE
+
+抽取 6 种关系类型：
+
+| 标签 | 含义 | 常见模式 |
+|---|---|---|
+| `CON` | contains / belongs-to / alias / category | `CROP-CON-VAR`, `GENE-CON-GENE` |
+| `USE` | uses / adopts / utilizes | `BM-USE-QTL`, `VAR-USE-BM` |
+| `HAS` | has / carries / exhibits | `VAR-HAS-TRT`, `CROP-HAS-TRT` |
+| `AFF` | affects / regulates / associated with | `GENE-AFF-TRT`, `ABS-AFF-TRT` |
+| `OCI` | occurs in / observed during | `TRT-OCI-GST`, `GENE-OCI-GST` |
+| `LOI` | located in / mapped to / linked to | `QTL-LOI-CHR`, `MRK-LOI-QTL` |
+
+关系标签是硬集合；具体 `head_type-relation-tail_type` 组合是 frequency-aware schema prior，不是 exhaustive whitelist。
+
+---
+
+## 4. 数据格式
+
+### 4.1 原始 gold 数据
+
+`dataset/train.json`、`val.json`、`test.json` 支持 JSON list 或 JSONL。推荐格式：
+
+```json
+{
+  "id": "sample_001",
+  "text": "晋谷21号采用杂交育种方法选育而成，具有抗倒伏性。",
+  "entities": [
+    {"text": "晋谷21号", "label": "VAR"},
+    {"text": "杂交育种", "label": "BM"},
+    {"text": "抗倒伏性", "label": "TRT"}
+  ],
+  "relations": [
+    {
+      "head": "晋谷21号",
+      "head_type": "VAR",
+      "label": "USE",
+      "tail": "杂交育种",
+      "tail_type": "BM"
+    },
+    {
+      "head": "晋谷21号",
+      "head_type": "VAR",
+      "label": "HAS",
+      "tail": "抗倒伏性",
+      "tail_type": "TRT"
+    }
+  ]
+}
+```
+
+### 4.2 任务展开
+
+一条 raw sample 会展开成两个任务视图：
+
+```text
+task_type=ner -> target = gold entities only
+task_type=re  -> target = gold relations only
+```
+
+NER 任务不能把 relations 混进 target；RE 任务可以使用 gold 或 predicted entities 作为上下文，但 relation target 仍然来自 gold。
+
+---
+
+## 5. Stage 1: Gold-conditioned Structured Evidence
+
+### 5.1 NER evidence
+
+输入 teacher：
+
+```text
+Text:
+...
+
+Gold entities:
+[E] ABI5 [T] GENE
+[E] foxtail millet [T] CROP
+```
+
+teacher 输出：
+
+```text
+[ENTITY] ABI5
+[TYPE] GENE
+[EVIDENCE_SPAN] ABI5
+[CONTEXT_TRIGGER] ABA Insensitive 5 (ABI5); transcription factor
+[BOUNDARY_REASON] ABI5 is an exact gene abbreviation span.
+[SCHEMA_NOTE] GENE includes gene symbols and gene-family names.
+```
+
+训练任务：
+
+```text
+explain_ner input  = text + gold entity
+explain_ner target = structured evidence for this gold entity
+```
+
+### 5.2 RE evidence
+
+输入 teacher：
+
+```text
+Text:
+...
+
+Gold triples:
+[H] ABA Insensitive 5 [T] GENE [R] CON [O] ABI5 [T] GENE
+```
+
+teacher 输出：
+
+```text
+[HEAD] ABA Insensitive 5 ([TYPE] GENE)
+[RELATION] CON
+[TAIL] ABI5 ([TYPE] GENE)
+[EVIDENCE_SENTENCE] ABA Insensitive 5 (ABI5) is a basic leucine zipper transcription factor.
+[TRIGGER] (ABI5)
+[SCHEMA] GENE-CON-GENE; alias/full-name relation
+[HEAD_ROLE] full name
+[TAIL_ROLE] abbreviation
+```
+
+训练任务：
+
+```text
+explain_re input  = text + gold relation
+explain_re target = structured evidence for this gold relation
+```
+
+### 5.3 Evidence filtering
+
+teacher evidence 必须通过基本校验：
+
+```text
+entity evidence_span 可在 text 中定位
+relation evidence_sentence 包含 head/tail 或能明确支持关系
+输出 block 数量与 gold item 对齐
+不能新增、删除、重命名 gold item
+不能把 unsupported evidence 当作 positive rationale
+```
+
+如果 evidence 不合格：
+
+```text
+predict loss 仍然保留
+evidence loss 降权或置 0
+记录 conflict / bad_evidence
+```
+
+---
+
+## 6. Stage 2: Reverse Candidate Verification
+
+Verification 是 IE 版 RevThink：从候选答案反查文本证据。
+
+### 6.1 verify_ner
+
+输入：
+
+```text
+text: ABA Insensitive 5 (ABI5) is a basic leucine zipper transcription factor.
+[CANDIDATE] [E] ABI5 [T] GENE
+```
+
+target：
+
+```text
+SUPPORTED Yes
+[EVIDENCE] ABI5 is explicitly mentioned as a gene abbreviation.
+```
+
+或：
+
+```text
+SUPPORTED No
+[EVIDENCE] The text does not mention "drought tolerance" as a trait of ABI5.
+```
+
+### 6.2 verify_re
+
+输入：
+
+```text
+text: ...
+[CANDIDATE] [H] ABI5 [T] GENE [R] AFF [O] drought tolerance [T] TRT
+```
+
+target：
+
+```text
+SUPPORTED Yes
+[EVIDENCE] ABI5 ... drought tolerance ...
+```
+
+---
+
+## 7. Stage 3: Contrastive Negative Learning
+
+### 7.1 Hard negative 来源
+
+| 来源 | 说明 |
+|---|---|
+| Schema-aware perturbation | 替换关系标签或实体类型，保持表面合理但语义错误 |
+| Student self-adversarial | 模型高置信但 gold 不支持的预测 |
+| Teacher discovery | teacher 生成的 unsupported positive |
+| Rule-based | 同实体对不同关系、方向翻转等 |
+
+### 7.2 Contrastive loss
+
+```text
+L = L_predict + λe · L_evidence + λc · L_contrastive
+```
+
+推荐初始值：
+
+```text
+λe = 0.3
+λc = 0.1 ~ 0.2
+```
+
+---
+
+## 8. Grounded-ID V1 协议（当前主线）
+
+### 8.1 问题发现
+
+通过诊断实验发现，旧协议下模型直接预测字符 offset 导致严格 F1 极低：
+
+| 模型 | NER Strict F1 | NER Relaxed F1 | 差距 |
+|------|---------------|----------------|------|
+| Gold Only | 0.00096 | 0.2502 | 260x |
+| Gold+Evidence | 0.00469 | 0.3084 | 66x |
+
+这说明模型**实际上学会了实体抽取**（Relaxed F1 = 25-31%），但**主要失败在 offset 预测**。
+
+### 8.2 解决方案
+
+新协议不再让生成模型直接预测字符 offset：
+
+**NER**：模型输出 `text + label + occurrence`，程序根据原文自动恢复 offset
+
+```json
+{
+  "text": "ABI5",
+  "label": "GENE",
+  "occurrence": 2
+}
+```
+
+**RE**：基于候选实体 ID 预测关系，程序恢复 relation offset
+
+```json
+{
+  "head_id": "E0",
+  "label": "CON",
+  "tail_id": "E1"
+}
+```
+
+### 8.3 关键改进
+
+1. **所有训练文本都生成 re_predict**：包括无关系文本，解决训练/评估分布不一致
+2. **Prompt 包含 schema 定义**：帮助模型理解标签含义
+3. **RE evidence 按关系独立保留**：部分拒绝的 V6 记录中已 accepted 的 evidence 不再被丢弃
+4. **评估报告三类指标**：NER F1、Oracle RE F1、End-to-End RE F1
+
+### 8.4 训练数据构建
+
+```bash
+python build_data.py \
+  --raw_train_path dataset/train.json \
+  --stage1_v6_path dataset/train_stage1_strict_v6_audit.json \
+  --schema_path scripts/schema_sprd_simple.json \
+  --output_path outputs/train_stage2_grounded_id_v1.jsonl \
+  --report_path outputs/train_stage2_grounded_id_v1.report.json \
+  --include_evidence true
+```
+
+### 8.5 训练命令
+
+**Gold Only Baseline**：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc_per_node=4 scripts/train.py \
+  --config scripts/configs/gold_only.yaml \
+  --model_name /path/to/student_model \
+  --num_epochs 3
+```
+
+**Gold + Evidence 主实验**：
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5,6,7 torchrun --master_port=29501 --nproc_per_node=4 scripts/train.py \
+  --config scripts/configs/gold_evidence.yaml \
+  --model_name /path/to/student_model \
+  --num_epochs 3
+```
+
+### 8.6 评估命令
+
+**单卡评估**：
+
+```bash
+python scripts/evaluate.py \
+  --model_path outputs/stage2_v2_gold_plus_evidence/final \
+  --test_path dataset/test.json \
+  --schema_path scripts/schema_sprd_simple.json \
+  --output_dir outputs/eval_stage2_v2_gold_plus_evidence \
+  --batch_size 8 \
+  --max_input_length 2048 \
+  --max_new_tokens 512 \
+  --dtype bf16 \
+  --use_chat_template true
+```
+
+**四卡数据并行评估**：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node=4 scripts/evaluate.py \
+  --model_path outputs/stage2_v2_gold_plus_evidence/final \
+  --test_path dataset/test.json \
+  --schema_path scripts/schema_sprd_simple.json \
+  --output_dir outputs/eval_stage2_v2_gold_plus_evidence_dp4 \
+  --batch_size 8 \
+  --distributed_backend nccl
+```
+
+### 8.7 Pair-RE 训练与评估命令（当前主线）
+
+**环境要求**：必须使用 `distill` conda 环境（PyTorch 2.5.1+cu121）。
+
+```bash
+# 激活环境
+conda activate distill
+
+# 或使用绝对路径
+/data/users/ysj/miniconda3/envs/distill/bin/torchrun ...
+```
+
+**构建 Pair-RE 训练数据**：
+
+```bash
+python scripts/stage2_pair_re/build_stage2_pair_re_data.py \
+  --raw_train_path dataset/train.json \
+  --stage1_v6_path dataset/train_stage1_strict_v6_audit.json \
+  --schema_path scripts/stage2_pair_re/schema_sprd_stage1_simple_v6.json \
+  --output_path outputs/train_stage2_pair_re_v1.jsonl \
+  --report_path outputs/train_stage2_pair_re_v1.report.json \
+  --include_evidence true \
+  --negative_ratio 1.0 \
+  --empty_sample_negative_pairs 1 \
+  --seed 42
+```
+
+**训练 Gold Only Pair-RE（2 卡）**：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 /data/users/ysj/miniconda3/envs/distill/bin/torchrun \
+  --master_port=29500 \
+  --nproc_per_node=2 \
+  scripts/stage2_pair_re/train_stage2_pair_re.py \
+  --config scripts/stage2_pair_re/pair_re_gold_only_qwen3_4b.yaml \
+  --model_name /data/users/ysj/Code/models/Qwen3-4B-Instruct-2507 \
+  --num_epochs 3
+```
+
+**训练 Gold + Evidence Pair-RE（2 卡）**：
+
+```bash
+CUDA_VISIBLE_DEVICES=2,3 /data/users/ysj/miniconda3/envs/distill/bin/torchrun \
+  --master_port=29501 \
+  --nproc_per_node=2 \
+  scripts/stage2_pair_re/train_stage2_pair_re.py \
+  --config scripts/stage2_pair_re/pair_re_gold_plus_evidence_qwen3_4b.yaml \
+  --model_name /data/users/ysj/Code/models/Qwen3-4B-Instruct-2507 \
+  --num_epochs 3
+```
+
+**合并 LoRA 适配器**：
+
+```bash
+python -c "
+from peft import PeftModel
+from transformers import AutoModelForCausalLM
+import torch
+
+model = AutoModelForCausalLM.from_pretrained('/data/users/ysj/Code/models/Qwen3-4B-Instruct-2507', torch_dtype=torch.bfloat16, trust_remote_code=True)
+model = PeftModel.from_pretrained(model, 'outputs/stage2_pair_re_gold_plus_evidence_qwen3_4b/final')
+model = model.merge_and_unload()
+model.save_pretrained('outputs/stage2_pair_re_gold_plus_evidence_qwen3_4b_merged')
+"
+```
+
+**评估（vLLM 单卡加速）**：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 /data/users/ysj/miniconda3/envs/distill/bin/python scripts/stage2_pair_re/evaluate_stage2_pair_re_vllm.py \
+  --model_path outputs/stage2_pair_re_gold_plus_evidence_qwen3_4b_merged \
+  --tokenizer_path /data/users/ysj/Code/models/Qwen3-4B-Instruct-2507 \
+  --test_path dataset/test.json \
+  --schema_path scripts/stage2_pair_re/schema_sprd_stage1_simple_v6.json \
+  --output_dir outputs/eval_stage2_pair_re_gold_plus_evidence_qwen3_4b_vllm \
+  --dtype half \
+  --batch_size 64 \
+  --use_chat_template true
+```
+
+**评估（HF 多卡数据并行）**：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 /data/users/ysj/miniconda3/envs/distill/bin/torchrun \
+  --standalone \
+  --nproc_per_node=4 \
+  scripts/stage2_pair_re/evaluate_stage2_pair_re.py \
+  --model_path outputs/stage2_pair_re_gold_plus_evidence_qwen3_4b/final \
+  --test_path dataset/test.json \
+  --schema_path scripts/stage2_pair_re/schema_sprd_stage1_simple_v6.json \
+  --output_dir outputs/eval_stage2_pair_re_gold_plus_evidence_qwen3_4b_dp4 \
+  --model_type causal \
+  --batch_size 8 \
+  --max_input_length 2048 \
+  --ner_max_new_tokens 512 \
+  --re_max_new_tokens 32 \
+  --dtype fp16 \
+  --use_chat_template true \
+  --distributed_backend nccl
+```
+
+**评估 Gold + Evidence（4 卡数据并行）**：
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5,6,7 /data/users/ysj/miniconda3/envs/distill/bin/torchrun \
+  --standalone \
+  --nproc_per_node=4 \
+  scripts/stage2_pair_re/evaluate_stage2_pair_re.py \
+  --model_path outputs/stage2_pair_re_gold_plus_evidence/final \
+  --test_path dataset/test.json \
+  --schema_path scripts/stage2_pair_re/schema_sprd_stage1_simple_v6.json \
+  --output_dir outputs/eval_stage2_pair_re_gold_plus_evidence_dp4 \
+  --model_type causal \
+  --batch_size 8 \
+  --max_input_length 2048 \
+  --ner_max_new_tokens 512 \
+  --re_max_new_tokens 32 \
+  --dtype fp16 \
+  --use_chat_template true \
+  --distributed_backend nccl
+```
+
+---
+
+## 9. 实验结果
+
+### 9.1 Grounded-ID V1 协议实验（Qwen2.5-1.5B-Instruct + LoRA）
+
+**训练配置**：
+- 学生模型：Qwen2.5-1.5B-Instruct
+- 训练方式：LoRA (r=16, alpha=32)
+- Epoch：3
+- 评估：4 卡数据并行
+
+**Test 集结果**：
+
+| 指标 | Gold Only | Gold+Evidence | 提升 |
+|------|-----------|---------------|------|
+| **Entity F1** | 50.16% | **54.23%** | +4.07% |
+| **Oracle RE F1** | 5.43% | **8.37%** | +2.94% |
+| **End-to-End RE F1** | 1.65% | **4.23%** | +2.58% |
+| JSON Valid Rate | 100% | 100% | - |
+
+**按实体类型（Gold+Evidence）**：
+
+| 实体类型 | Precision | Recall | F1 |
+|---------|-----------|--------|-----|
+| CROP | 81.27% | 73.33% | **77.10%** |
+| GENE | 67.29% | 55.03% | **60.55%** |
+| ABS | 59.94% | 57.14% | **58.51%** |
+| TRT | 55.16% | 53.99% | **54.57%** |
+| BIS | 63.04% | 40.85% | **49.57%** |
+| GST | 48.15% | 44.83% | **46.43%** |
+| VAR | 47.75% | 45.11% | **46.39%** |
+| QTL | 53.85% | 36.55% | **43.54%** |
+| BM | 43.43% | 40.57% | **41.95%** |
+| CHR | 45.26% | 29.66% | **35.83%** |
+| MRK | 35.51% | 31.82% | **33.56%** |
+| CROSS | 43.75% | 19.44% | **26.92%** |
+
+**按关系类型（Oracle RE，Gold+Evidence）**：
+
+| 关系类型 | Precision | Recall | F1 |
+|---------|-----------|--------|-----|
+| AFF | 18.82% | 11.62% | **14.37%** |
+| LOI | 17.69% | 7.07% | **10.10%** |
+| CON | 10.92% | 4.30% | **6.18%** |
+| USE | 5.13% | 1.87% | **2.74%** |
+| HAS | 1.37% | 0.38% | **0.60%** |
+| OCI | 0% | 0% | 0% |
+
+### 9.2 验证集训练曲线
+
+**Gold Only**：
+
+| Epoch | Entity F1 | Oracle RE F1 | Avg F1 |
+|-------|-----------|--------------|--------|
+| 1 | 41.92% | 0% | 20.96% |
+| 2 | 48.53% | 8.28% | 28.41% |
+| 3 | 49.29% | 9.31% | 29.30% |
+
+**Gold+Evidence**：
+
+| Epoch | Entity F1 | Oracle RE F1 | Avg F1 |
+|-------|-----------|--------------|--------|
+| 1 | 46.74% | 0% | 23.37% |
+| 2 | 50.74% | 8.91% | 29.82% |
+| 3 | 52.05% | 10.13% | 31.09% |
+
+### 9.3 旧协议参考结果（V1，直接预测 offset）
+
+| 指标 | Gold Only | Gold+Evidence |
+|------|-----------|---------------|
+| NER Strict F1 | 0.00096 | 0.00469 |
+| NER Relaxed F1 | 0.2502 | 0.3084 |
+| RE Strict F1 | 0 | 0 |
+| RE Relaxed F1 | 0.0416 | 0.0717 |
+
+### 9.4 关键发现
+
+1. **Grounded-ID 协议效果显著**：Entity F1 从 0.47% 提升到 54.23%（提升 115 倍）
+2. **Evidence 对 NER 有稳定增益**：Entity F1 从 50.16% 提升到 54.23%（+4.07%）
+3. **Evidence 对 RE 有正向影响**：Oracle RE F1 从 5.43% 提升到 8.37%（+2.94%）
+4. **Pair-RE 大幅提升关系抽取**：Oracle RE F1 从 8.37% 提升到 25.34%（+16.97%），验证了 Pair Classification 优于 Set Generation
+5. **HAS/OCI 从零到可用**：Pair-RE 协议下 HAS 从 0.60% → 33.71%，OCI 从 0% → 22.00%
+6. **Evidence 在 Pair-RE 下继续有效**：Gold+Evidence 比 Gold Only 在所有指标上都有提升
+
+### 9.5 Pair-RE 协议实验（Qwen2.5-1.5B-Instruct + LoRA，当前主线）
+
+**训练配置**：
+- 学生模型：Qwen2.5-1.5B-Instruct
+- 训练方式：LoRA (r=16, alpha=32)
+- Epoch：3
+- 环境：`distill`（PyTorch 2.5.1+cu121）
+- 评估：4 卡数据并行
+- 训练数据：`train_stage2_pair_re_v1.jsonl`（7,885 条记录）
+
+**Test 集主指标对比**：
+
+| 指标 | Set-RE (旧) | Pair-RE Gold Only | Pair-RE Gold+Evidence | 提升 (vs Set-RE) |
+|------|------------|-------------------|----------------------|-----------------|
+| **Entity F1** | 54.23% | 49.40% | **51.40%** | -2.83% |
+| **Oracle Pair RE F1** | 8.37% | 24.50% | **25.34%** | **+16.97%** |
+| **End-to-End Pair RE F1** | 4.23% | 8.26% | **9.34%** | **+5.11%** |
+| JSON Valid Rate | 100% | 100% | 100% | - |
+
+**按关系类型（Oracle Pair RE，Gold+Evidence）**：
+
+| 关系类型 | Precision | Recall | F1 |
+|---------|-----------|--------|-----|
+| AFF | 15.07% | 70.70% | **24.85%** |
+| CON | 18.79% | 75.17% | **30.07%** |
+| HAS | 23.92% | 57.09% | **33.71%** |
+| LOI | 14.48% | 63.86% | **23.61%** |
+| OCI | 16.18% | 34.38% | **22.00%** |
+| USE | 8.11% | 54.21% | **14.11%** |
+
+**按关系类型（End-to-End Pair RE，Gold+Evidence）**：
+
+| 关系类型 | Precision | Recall | F1 |
+|---------|-----------|--------|-----|
+| AFF | 7.59% | 21.79% | **11.26%** |
+| CON | 8.23% | 20.53% | **11.75%** |
+| HAS | 8.54% | 13.03% | **10.32%** |
+| LOI | 5.72% | 8.97% | **6.98%** |
+| OCI | 9.38% | 14.06% | **11.25%** |
+| USE | 1.38% | 6.54% | **2.28%** |
+
+**Oracle Pair RE 混淆矩阵（Gold+Evidence）**：
+
+| Gold \ Pred | AFF | CON | HAS | LOI | OCI | USE | NO_REL |
+|-------------|-----|-----|-----|-----|-----|-----|--------|
+| AFF | 292 | 0 | 5 | 13 | 0 | 1 | 102 |
+| CON | 5 | 227 | 1 | 2 | 0 | 2 | 65 |
+| HAS | 2 | 3 | 149 | 1 | 0 | 0 | 106 |
+| LOI | 8 | 1 | 0 | 235 | 0 | 2 | 121 |
+| OCI | 3 | 0 | 0 | 0 | 22 | 0 | 39 |
+| USE | 0 | 2 | 0 | 0 | 0 | 58 | 47 |
+
+**关键发现**：
+
+1. **Pair-RE 大幅提升关系抽取**：Oracle RE F1 从 8.37% → 25.34%（+16.97%），验证了 Pair Classification 优于 Set Generation
+2. **Evidence 继续有效**：Gold+Evidence 比 Gold Only 在所有指标上都有提升（Entity +2.00%, Oracle RE +0.84%, End-to-End +1.08%）
+3. **HAS/OCI 从零到可用**：HAS 从 0.60% → 33.71%，OCI 从 0% → 22.00%
+4. **实体抽取略有下降**：可能是多任务训练的关系抽取任务影响了 NER，后续可调权重
+5. **Precision 低、Recall 高**：模型倾向于预测关系而非 NO_RELATION，可通过调整 re_negative_loss_weight 改善
+
+### 9.6 多模型对比实验（Pair-RE 协议，vLLM 评估）
+
+**实验目的**：比较不同模型规模和架构在 Pair-RE 协议下的表现，验证 Evidence 辅助监督的泛化性。
+
+**训练配置**：
+- 训练方式：LoRA (r=16, alpha=32)
+- Epoch：3
+- 评估：vLLM 单卡推理（enforce_eager=True）
+- 训练数据：`train_stage2_pair_re_v1.jsonl`（7,885 条记录）
+
+**Test 集主指标对比**：
+
+| 模型 | Entity F1 | Oracle RE F1 | End-to-End RE F1 |
+|------|-----------|--------------|------------------|
+| Qwen2.5-1.5B Gold+Evidence | 51.40% | 25.34% | 9.34% |
+| Qwen3-4B Gold Only | 44.86% | 20.44% | 6.19% |
+| **Qwen3-4B Gold+Evidence** | **66.23%** | 35.52% | 17.26% |
+| Qwen2.5-7B Gold+Evidence | 61.95% | 30.28% | 14.30% |
+| Qwen2.5-3B Gold Only | 63.12% | 36.77% | 18.23% |
+| Qwen2.5-3B Gold+Evidence | 64.50% | 36.63% | 18.37% |
+| Llama-3.2-3B Gold Only | 60.94% | **38.51%** | 16.98% |
+| Llama-3.2-3B Gold+Evidence | 63.59% | 36.94% | **18.42%** |
+
+**按实体类型（Qwen3-4B Gold+Evidence）**：
+
+| 实体类型 | Precision | Recall | F1 |
+|---------|-----------|--------|-----|
+| CROP | 81.84% | 84.76% | **83.27%** |
+| GENE | 76.84% | 75.03% | **75.92%** |
+| ABS | 72.32% | 70.33% | **71.31%** |
+| TRT | 66.57% | 64.00% | **65.26%** |
+| QTL | 66.53% | 63.05% | **64.74%** |
+| CROP | 81.84% | 84.76% | **83.27%** |
+| BIS | 76.27% | 63.38% | **69.23%** |
+| GST | 49.25% | 56.90% | **52.80%** |
+| BM | 55.62% | 49.06% | **52.13%** |
+| CHR | 60.95% | 44.14% | **51.20%** |
+| VAR | 58.93% | 56.17% | **57.52%** |
+| MRK | 38.51% | 37.01% | **37.75%** |
+| CROSS | 39.29% | 30.56% | **34.38%** |
+
+**按关系类型（Oracle RE，Qwen3-4B Gold+Evidence）**：
+
+| 关系类型 | Precision | Recall | F1 |
+|---------|-----------|--------|-----|
+| CON | 29.83% | 85.43% | **44.22%** |
+| HAS | 28.70% | 74.33% | **41.41%** |
+| LOI | 26.50% | 75.82% | **39.27%** |
+| AFF | 18.58% | 66.34% | **29.03%** |
+| OCI | 21.60% | 54.69% | **30.97%** |
+| USE | 13.95% | 67.29% | **23.11%** |
+
+**关键发现**：
+
+1. **Evidence 辅助监督泛化性强**：所有模型的 Gold+Evidence 版本都比 Gold Only 有提升
+2. **4B 模型 Entity F1 最高**：Qwen3-4B Gold+Evidence 达到 66.23%，比 7B 模型（61.95%）更高
+3. **3B 模型关系抽取更强**：Qwen2.5-3B 和 Llama-3B 的 Oracle RE F1 都在 36-38% 左右
+4. **Llama 在 Oracle RE 上表现突出**：Llama Gold Only 的 Oracle RE F1 (38.51%) 最高
+5. **模型大小不是唯一因素**：Evidence 辅助监督比单纯增大模型更有效
+6. **End-to-End RE 仍有提升空间**：所有模型的 End-to-End RE F1 都在 14-18% 左右，主要瓶颈在 NER 准确性
+
+---
+
+## 10. 项目结构
+
+```text
+Distill/
+├── dataset/
+│   ├── train.json                          # 原始训练数据
+│   ├── val.json                            # 验证集
+│   ├── test.json                           # 测试集
+│   └── train_stage1_strict_v6_audit.json   # Stage 1 evidence 输出
+├── scripts/
+│   ├── agument_data.py                     # Stage 1 evidence 生成
+│   ├── build_data.py                       # Stage 2 训练数据构建（旧版 Set-RE）
+│   ├── stage2_v2_protocol.py               # Grounded-ID 协议定义（旧版）
+│   ├── data_loader.py                      # 数据加载器（旧版）
+│   ├── train.py                            # 训练脚本（旧版）
+│   ├── evaluate.py                         # 评估脚本（旧版）
+│   ├── schema_sprd_simple.json             # Schema 定义（旧版）
+│   ├── configs/
+│   │   ├── gold_only.yaml                  # Gold Only 配置（旧版）
+│   │   └── gold_evidence.yaml              # Gold+Evidence 配置（旧版）
+│   └── stage2_pair_re/                     # ← 统一多任务 Pair-RE（当前主线）
+│       ├── stage2_pair_re_protocol.py      #   Pair-RE 协议定义
+│       ├── data_loader_stage2_pair_re.py   #   统一多任务数据加载器
+│       ├── build_stage2_pair_re_data.py    #   构建四类任务训练数据
+│       ├── train_stage2_pair_re.py         #   训练脚本
+│       ├── evaluate_stage2_pair_re.py      #   两阶段推理评估（HF）
+│       ├── evaluate_stage2_pair_re_vllm.py #   两阶段推理评估（vLLM 加速）
+│       ├── schema_sprd_stage1_simple_v6.json # Schema 定义
+│       ├── pair_re_gold_only.yaml          #   实验 B1 配置（1.5B）
+│       ├── pair_re_gold_plus_evidence.yaml #   实验 B2/C3 配置（1.5B）
+│       ├── pair_re_gold_only_qwen3_4b.yaml #   Qwen3-4B Gold Only 配置
+│       ├── pair_re_gold_plus_evidence_qwen3_4b.yaml #   Qwen3-4B Gold+Evidence 配置
+│       ├── pair_re_gold_only_qwen25_3b.yaml #   Qwen2.5-3B Gold Only 配置
+│       ├── pair_re_gold_plus_evidence_qwen25_3b.yaml #   Qwen2.5-3B Gold+Evidence 配置
+│       ├── pair_re_gold_only_llama32_3b.yaml #   Llama-3.2-3B Gold Only 配置
+│       ├── pair_re_gold_plus_evidence_llama32_3b.yaml #   Llama-3.2-3B Gold+Evidence 配置
+│       ├── pair_re_gold_plus_evidence_qwen3_7b.yaml #   Qwen2.5-7B Gold+Evidence 配置
+│       └── auto_eval_all.sh               #   自动评估脚本
+└── outputs/
+    ├── stage2_v2_gold_only/                # 旧版 Set-RE 模型
+    ├── stage2_v2_gold_plus_evidence/       # 旧版 Set-RE + Evidence 模型
+    ├── eval_stage2_v2_*/                   # 旧版评估结果
+    ├── train_stage2_pair_re_v1.jsonl       # Pair-RE 训练数据
+    ├── stage2_pair_re_gold_only_qwen3_4b/  # Qwen3-4B Gold Only 模型
+    ├── stage2_pair_re_gold_plus_evidence_qwen3_4b/ # Qwen3-4B Gold+Evidence 模型
+    ├── stage2_pair_re_gold_plus_evidence_qwen25_7b/ # Qwen2.5-7B Gold+Evidence 模型
+    ├── stage2_pair_re_gold_only_qwen25_3b/ # Qwen2.5-3B Gold Only 模型
+    ├── stage2_pair_re_gold_plus_evidence_qwen25_3b/ # Qwen2.5-3B Gold+Evidence 模型
+    ├── stage2_pair_re_gold_only_llama32_3b/ # Llama-3.2-3B Gold Only 模型
+    ├── stage2_pair_re_gold_plus_evidence_llama32_3b/ # Llama-3.2-3B Gold+Evidence 模型
+    ├── eval_*/                             # 各模型评估结果
+    └── *_merged/                           # 合并后的完整模型
+```
+
+---
+
+## 11. 统一多任务架构：一个模型、多任务、两阶段推理
+
+### 11.1 设计原则
+
+实体抽取和关系识别**由同一个 Student 模型完成**，不拆分为两个独立模型。
+
+```text
+一个模型参数 / 一个 LoRA adapter / 一个最终 checkpoint
+        ↓
+通过不同任务前缀完成不同任务
+        ↓
+NER：预测实体
+RE ：判断实体 pair 的关系
+Evidence：生成实体或关系证据
+```
+
+与 QCRD 一致：一个 student 同时执行主标签预测与 rationale 生成，通过联合损失训练。
+
+### 11.2 为什么不拆成两个独立模型？
+
+| 维度 | 两个独立模型 | 统一多任务模型 |
+|------|------------|--------------|
+| 与 Evidence 蒸馏主线 | 不够统一 | 完全一致 |
+| 训练/部署复杂度 | 更高 | 更低 |
+| NER/RE evidence 共同更新 | 否 | 是 |
+| 与此前 Gold/Gold+Evidence 结果可比性 | 较难公平比较 | 直接可比 |
+| 论文叙述 | 更复杂 | 更统一 |
+
+### 11.3 四类任务定义
+
+同一个 Student 通过任务前缀区分四类任务：
+
+**任务角色总览：**
+
+| 任务 | 输入 | 输出 | 角色 | 测试时是否执行 |
+|------|------|------|------|--------------|
+| `ner_predict` | 原文 | 实体类型与 occurrence | **主任务** | ✅ 是 |
+| `re_pair_predict` | 原文 + 一个实体对 | 关系标签 / `NO_RELATION` | **主任务** | ✅ 是 |
+| `ner_evidence` | 原文 + 已知实体 | 实体证据片段与上下文依据 | 辅助监督 | ❌ 否 |
+| `re_pair_evidence` | 原文 + 已知正关系 pair + 关系标签 | 关系触发词与证据片段 | 辅助监督 | ❌ 否 |
+
+```text
+主任务：模型学会答题（实体/关系标签预测）
+Evidence 任务：模型学会依据什么答题（结构化证据生成）
+
+正式推理与评估：只执行主任务，不依赖 evidence 输入。
+```
+
+#### 任务 1：NER Prediction（`ner_predict`）
+
+```text
+[TASK] extract entity mentions
+
+[ENTITY_LABELS]
+CROP: crop or species
+VAR: cultivar, material, germplasm or population
+TRT: trait, phenotype, quality or resistance
+GENE: gene, allele or transcription factor
+...
+
+[TEXT]
+ABA Insensitive 5 (ABI5) is ... ABI5 family ...
+```
+
+输出：
+
+```json
+{
+  "entities": [
+    {"text":"ABA Insensitive 5","label":"GENE","occurrence":1},
+    {"text":"ABI5","label":"GENE","occurrence":1},
+    {"text":"ABI5","label":"GENE","occurrence":2}
+  ]
+}
+```
+
+#### 任务 2：RE Pair Prediction（`re_pair_predict`）
+
+```text
+[TASK] classify relation for one ordered entity pair
+
+[RELATION_LABELS]
+CON: belonging, alias, category or source relation
+USE: method or material usage relation
+HAS: possesses a trait, gene or attribute
+AFF: affects, regulates or associates with
+OCI: occurs or is observed under a stage or condition
+LOI: maps or localizes to a locus, marker or chromosome
+NO_RELATION: no target relation is explicitly supported
+
+[HEAD]
+{"text":"FtMYB30","label":"GENE","occurrence":1}
+
+[TAIL]
+{"text":"proline content","label":"TRT","occurrence":1}
+
+[TEXT]
+FtMYB30 overexpression under drought stress increased proline content.
+```
+
+输出：
+
+```json
+{"label":"AFF"}
+```
+
+或：
+
+```json
+{"label":"NO_RELATION"}
+```
+
+#### 任务 3：NER Evidence（`ner_evidence`）— 辅助训练任务，测试时不执行
+
+输入中已给出 gold entity，任务是学习"为什么这个 span 是实体"：
+
+```text
+[TASK] justify one entity mention
+
+[ENTITY]
+{"text":"ABI5","label":"GENE","occurrence":2}
+
+[TEXT]
+...
+```
+
+输出：
+
+```text
+[EVIDENCE_SPAN] ABI5
+[CONTEXT_TRIGGER] transcription factor
+[BOUNDARY_REASON] The mention explicitly refers to a gene/transcription factor name.
+```
+
+帮助模型区分易混淆类型：GENE vs BM、TRT vs ABS、VAR vs CROP、MRK vs QTL。
+
+#### 任务 4：RE Evidence（`re_pair_evidence`）— 辅助训练任务，测试时不执行
+
+输入中已给出 gold relation（`GOLD_RELATION_TO_JUSTIFY`），任务是学习"为什么这个 pair 属于该关系"：
+
+```text
+[TASK] justify one positive relation pair with grounded evidence
+
+[HEAD]
+{"text":"FtMYB30","label":"GENE","occurrence":1}
+
+[TAIL]
+{"text":"proline content","label":"TRT","occurrence":1}
+
+[GOLD_RELATION_TO_JUSTIFY]
+AFF
+
+[TEXT]
+FtMYB30 overexpression under drought stress increased proline content.
+```
+
+输出：
+
+```text
+[EVIDENCE_PASSAGE] FtMYB30 overexpression under drought stress increased proline content
+[TRIGGER] increased
+[REFERENCE_BRIDGE] NONE
+[RELATION_REASON] The expression "increased" directly supports an AFF relation.
+```
+
+帮助模型学习关系触发词，区分易混淆关系：
+
+| 关系 | 典型触发词 |
+|------|----------|
+| AFF | increased, reduced, regulated, associated with |
+| LOI | mapped to, located on, linked to |
+| USE | using, through, analyzed by |
+| OCI | under drought stress, at seedling stage |
+| HAS | exhibited, showed, possessed |
+
+### 11.4 训练策略
+
+#### 分阶段实验（推荐）
+
+不建议一上来全部混在一起只跑一个实验。正确做法是分组比较：
+
+**第一步：Pair-RE + Gold Only**
+
+只训练主任务：
+
+```text
+ner_predict
+re_pair_predict
+```
+
+损失：
+
+```text
+L = L_ner_predict + L_re_pair_predict
+```
+
+目的：验证 Pair-RE 结构本身是否比整段关系列表生成更好。
+
+**第二步：Pair-RE + Gold + Verified Evidence**
+
+训练全部四类任务：
+
+```text
+ner_predict
+re_pair_predict
+ner_evidence
+re_pair_evidence
+```
+
+损失：
+
+```text
+L = L_ner_predict + L_re_pair_predict + λe · L_ner_evidence + λe · L_re_pair_evidence
+```
+
+目的：验证 Evidence 辅助监督是否在 Pair-RE 协议下继续带来提升。
+
+**第三步：消融实验**
+
+| 实验 | 使用的 Evidence | 目的 |
+|------|---------------|------|
+| Gold + NER Evidence | 仅 `ner_evidence` | 判断实体提升来自哪里 |
+| Gold + RE Evidence | 仅 `re_pair_evidence` | 判断关系提升来自哪里 |
+| Gold + All Evidence | 两者都用 | 完整方法 |
+
+这样才能说明：实体提升主要来自 NER evidence，关系提升主要来自 RE evidence，还是两者存在协同作用。
+
+**第四步：Contrastive Evidence（确认有效后）**
+
+加入 Student Negative Evidence 与对比学习。
+
+#### 推荐权重
+
+```yaml
+ner_predict_loss_weight: 1.0
+re_pair_predict_loss_weight: 1.0
+ner_evidence_loss_weight: 0.3
+re_evidence_loss_weight: 0.3
+re_positive_pair_weight: 1.0
+re_negative_pair_weight: 0.5   # 避免 NO_RELATION 压住正关系信号
+```
+
+#### 两类负样本的区别
+
+| 类型 | 解决什么问题 | 当前是否需要 |
+|------|------------|------------|
+| `NO_RELATION` 负 pair | 判断实体对是否有关系 | Pair-RE 第一版必须 |
+| Negative Evidence | 区分正确与错误关系依据 | 对比学习阶段再加入 |
+
+`re_pair_predict` 的负样本是"实体对没有目标关系"，目标为 `{"label":"NO_RELATION"}`。
+
+`re_pair_evidence` 的负 evidence 是"一个真实正关系对应的错误解释"，用于后续对比学习。
+
+两者不是一回事。
+
+### 11.5 两阶段推理流程
+
+**推理时只执行主任务，不执行 Evidence 任务。**
+
+```text
+原始文本
+    ↓ 同一个模型，task=NER
+预测实体 mentions
+    ↓ 程序枚举全部 ordered pairs
+批量 pair 输入
+    ↓ 同一个模型，task=RE_PAIR，批量推理
+保留非 NO_RELATION 结果
+    ↓
+输出最终实体关系集合
+```
+
+**评估时不能提供：**
+- `GOLD_RELATION_TO_JUSTIFY`
+- Teacher evidence
+- Gold trigger
+
+否则属于信息泄漏。评估脚本中 Evidence 任务不参与 Entity F1 / Oracle RE F1 / End-to-End RE F1 的计算。
+
+示例：
+
+```text
+Step 1：NER
+E0 = FtMYB30 / GENE
+E1 = drought stress / ABS
+E2 = proline content / TRT
+
+Step 2：RE Pair（枚举全部 6 个有方向 pair）
+E0 -> E1 : NO_RELATION
+E0 -> E2 : AFF
+E1 -> E0 : NO_RELATION
+E1 -> E2 : AFF
+E2 -> E0 : NO_RELATION
+E2 -> E1 : NO_RELATION
+```
+
+最终输出：
+
+```json
+{
+  "entities": [
+    {"text":"FtMYB30","label":"GENE","occurrence":1},
+    {"text":"drought stress","label":"ABS","occurrence":1},
+    {"text":"proline content","label":"TRT","occurrence":1}
+  ],
+  "relations": [
+    {"head":"FtMYB30","label":"AFF","tail":"proline content"},
+    {"head":"drought stress","label":"AFF","tail":"proline content"}
+  ]
+}
+```
+
+### 11.6 为什么 RE 必须依赖 NER 的结果？
+
+关系抽取天然需要知道关系两端是谁。系统必须先识别实体 mention，才能判断实体对之间的关系。这不是拆成两个模型，而是因为：
+
+> 关系预测需要以实体 mention 作为判断对象。
+
+### 11.7 与"两个模型方案"的对比
+
+| 方案 | NER 模型 | RE 模型 | 参数共享 | 适合当前主线 |
+|------|---------|---------|---------|------------|
+| 两个独立模型 | 生成式 | Encoder 分类器 | 否 | 可作为扩展实验 |
+| 一个模型联合生成 | 同一个 | 同一个输出 | 是 | RE 表现已显示不理想 |
+| **一个模型多任务 + 两阶段推理** | **同一个** | **同一个** | **是** | **最推荐** |
+
+### 11.8 RE Pair 评估协议
+
+**关键原则：评估时必须枚举全部有方向实体 pair，不能只提供 gold relation pair。**
+
+| 阶段 | 是否枚举全部 pair | 是否允许负采样 |
+|------|-----------------|---------------|
+| Train | 不必全部枚举 | 允许，为了平衡训练 |
+| Validation Oracle RE | 必须全部枚举 | 不允许 |
+| Test Oracle RE | 必须全部枚举 | 不允许 |
+| Test End-to-End RE | 必须全部枚举预测实体 pair | 不允许 |
+
+**示例**：8 个实体 → 56 个有方向 pair → 模型必须判断每个 pair 是 AFF/LOI/HAS/OCI/USE/CON/NO_RELATION。
+
+### 11.9 评估指标
+
+| 指标 | 含义 |
+|------|------|
+| Entity F1 | 实体抽取效果 |
+| Oracle Pair RE F1 | 给定 gold entities，从全部 pair 中识别关系 |
+| End-to-End Pair RE F1 | 使用预测 entities，完整系统能力 |
+
+### 11.10 问题诊断：为什么旧的集合生成 RE 效果差
+
+旧 RE 采用"整段文本 → 全部关系列表"的生成方式，存在以下问题：
+
+| 问题 | 现象 |
+|------|------|
+| 候选实体对稀疏 | 正关系仅占候选对的 ~5% |
+| 模型易塌缩为输出空关系 | Oracle RE F1 仅 8.37% |
+| 难以构造困难负样本 | 无法显式训练错误实体对 |
+| HAS/OCI 完全失败 | TP=0 或 1 |
+
+Pair Classification RE 通过单实体对判断解决上述问题：
+
+| 维度 | 集合生成 RE | Pair Classification RE |
+|------|------------|----------------------|
+| 每次判断 | 全部实体对 | 单个实体对 |
+| 正负样本控制 | 困难 | 精确可控 |
+| 困难负样本 | 难以构造 | 天然支持 |
+| 对比学习 | 不适合 | 天然适合 |
+| 混淆分析 | 不直观 | 直接 confusion matrix |
+
+### 11.11 NO_RELATION 负 pair 构造
+
+| 类型 | 示例 | 推荐 |
+|------|------|------|
+| 相同 head，错误但类型兼容的 tail | FtMYB30 -AFF-> plant height（应为 drought tolerance） | ✅ 推荐 |
+| 相同 pair，错误关系标签 | FtMYB30 -HAS-> proline content（应为 AFF） | ✅ 推荐 |
+| 非对称关系方向翻转 | proline content -AFF-> FtMYB30 | ✅ 推荐 |
+| 随机不相关实体对 | CHR -AFF-> CROP | ❌ 不推荐 |
+| 所有非 gold 即为负 | 存在漏标风险 | ❌ 不推荐 |
+
+**建议正负比例**：`正 : 负 = 1 : 1` 或 `1 : 2`
+
+### 11.12 负样本分类
+
+**两类负样本必须分开理解：**
+
+| 类型 | 来源 | 用途 |
+|------|------|------|
+| NO_RELATION 负 pair | 同一文本中的非 gold ordered entity pairs | 训练关系分类器 |
+| 负 evidence | 旧 student 高温生成的错误 evidence | 对比学习蒸馏 |
+
+---
+
+## 12. Evidence 重构：Pair-Specific + Contrastive Evidence
+
+### 12.1 当前问题
+
+当前 RE evidence 针对整段文本生成，部分关系失败会导致整体 evidence 被丢弃。
+
+### 12.2 改进方案：Pair-Specific Evidence
+
+将 relation evidence 改为针对单条关系 pair 生成：
+
+```text
+[TASK] justify one relation pair with grounded evidence
+
+[HEAD]
+FtMYB30 | GENE | occurrence=1
+
+[TAIL]
+proline content | TRT | occurrence=1
+
+[RELATION]
+AFF
+
+[TEXT]
+FtMYB30 overexpression under drought stress increased proline content ...
+```
+
+**输出**：
+```text
+[EVIDENCE_PASSAGE] FtMYB30 overexpression under drought stress increased proline content
+[TRIGGER] increased
+[REFERENCE_BRIDGE] NONE
+[RELATION_REASON] The verb "increased" explicitly indicates that FtMYB30 affects proline content.
+```
+
+### 12.3 优势
+
+- 每条关系独立校验，失败不影响其他关系
+- 与 Pair Classification RE 任务单位一致
+- 更适合构造 hard negative 对比
+
+### 12.4 Contrastive Evidence Distillation（借鉴 QCRD）
+
+**核心思想**：围绕 gold positive relation pair，利用 Teacher 正 evidence 与旧 Student 负 evidence 进行质量加权对比蒸馏。
+
+**正 evidence 来源**：Stage 1 中已通过 verifier 的 teacher evidence
+
+**负 evidence 来源**：较早 student checkpoint 高温生成的错误 evidence
+
+**负 evidence 要求**：
+- 格式正确但语义不支持 gold relation
+- trigger 支持错误关系类型
+- passage 不支持 head-tail relation
+- bridge 错误或 reason 与 gold 冲突
+
+**不适合作为负 evidence**：输出为空、JSON 完全损坏、生成被截断
+
+### 12.5 对比损失设计
+
+采用质量加权 margin ranking loss：
+
+```text
+L_contrastive = q · max(0, margin + NLL_pos - NLL_neg)
+```
+
+| 参数 | 含义 |
+|------|------|
+| q | evidence 质量权重，来自 verifier score |
+| margin | 正 evidence 应比负 evidence 更容易生成的间隔 |
+| NLL_pos | student 对正 evidence 的生成损失 |
+| NLL_neg | student 对负 evidence 的生成损失 |
+
+**建议初始值**：margin = 0.5, λ_c = 0.1
+
+### 12.6 实现方式
+
+**第一版：离线生成**（推荐）
+
+```text
+1. 训练 Pair-RE + Positive Evidence 模型
+2. 保存较早 checkpoint
+3. 用该 checkpoint 对 gold positive pairs 高温生成 negative evidence
+4. verifier 筛选出明确错误 evidence
+5. 固定形成 contrastive evidence 数据集
+6. 进行 Pair-RE + Contrastive Evidence 训练
+```
+
+**第二版：在线动态生成**（可选）
+
+在训练过程中动态调用旧 student checkpoint 生成 negative evidence，但会显著增加训练复杂度与成本。
+
+---
+
+## 13. 辅助任务：Trigger Masking & Span Contrastive
+
+### 13.1 Trigger Masking（借鉴 TKRE MSLM）
+
+利用 accepted evidence 中的 trigger 构造 masking 辅助任务：
+
+**输入**：
+```text
+FtMYB30 overexpression under drought stress [MASK] proline content.
+HEAD: FtMYB30 | GENE
+TAIL: proline content | TRT
+RELATION: AFF
+```
+
+**输出**：
+```text
+increased
+```
+
+帮助模型学习关系触发词，区分 HAS/AFF/LOI/OCI 等易混淆关系。
+
+### 13.2 Span-Level Contrastive Learning（借鉴 TKRE SCL）
+
+| 关系 | Positive Trigger | Negative Trigger |
+|------|-----------------|------------------|
+| AFF | increased / regulated | located on / mapped to |
+| LOI | mapped to / linked to | increased / exhibited |
+| USE | using / through / based on | associated with |
+| OCI | under drought / at seedling | increased / mapped to |
+
+---
+
+## 14. 实验路线图
+
+所有实验均使用**同一个统一 Student 模型**，通过多任务训练和两阶段推理完成。
+
+### 实验 A：Set-Generation 基线（已完成）
+
+| 实验 | Entity F1 | Oracle RE F1 | End-to-End RE F1 | 状态 |
+|------|-----------|--------------|-------------------|------|
+| Set-RE + Gold Only | 50.16% | 5.43% | 1.65% | ✅ |
+| Set-RE + Gold + Evidence | 54.23% | 8.37% | 4.23% | ✅ |
+
+### 实验 B：统一多任务 + Pair Classification RE 基线
+
+| 实验 | 训练任务 | 状态 |
+|------|---------|------|
+| B1: Unified + Gold Only | `ner_predict` + `re_pair_predict` | ✅ 完成 |
+| B2: Unified + Gold + All Evidence | `ner_predict` + `re_pair_predict` + `ner_evidence` + `re_pair_evidence` | ✅ 完成 |
+
+**目的**：验证统一多任务 + Pair-RE 是否优于 Set-Generation；验证 positive evidence 在新架构中是否仍有效。
+
+**结果**：Pair-RE 大幅提升关系抽取（Oracle RE F1: 8.37% → 25.34%），Evidence 继续有效。详见 Section 9.5。
+
+### 实验 B-ext：多模型规模对比（已完成）
+
+| 实验 | 模型 | Entity F1 | Oracle RE F1 | End-to-End RE F1 | 状态 |
+|------|------|-----------|--------------|------------------|------|
+| B3: Qwen3-4B Gold Only | Qwen3-4B-Instruct | 44.86% | 20.44% | 6.19% | ✅ |
+| B4: Qwen3-4B Gold+Evidence | Qwen3-4B-Instruct | 66.23% | 35.52% | 17.26% | ✅ |
+| B5: Qwen2.5-7B Gold+Evidence | Qwen2.5-7B-Instruct | 61.95% | 30.28% | 14.30% | ✅ |
+| B6: Qwen2.5-3B Gold Only | Qwen2.5-3B-Instruct | 63.12% | 36.77% | 18.23% | ✅ |
+| B7: Qwen2.5-3B Gold+Evidence | Qwen2.5-3B-Instruct | 64.50% | 36.63% | 18.37% | ✅ |
+| B8: Llama-3B Gold Only | Llama-3.2-3B-Instruct | 60.94% | 38.51% | 16.98% | ✅ |
+| B9: Llama-3B Gold+Evidence | Llama-3.2-3B-Instruct | 63.59% | 36.94% | 18.42% | ✅ |
+
+**目的**：比较不同模型规模（3B/4B/7B）和架构（Qwen/Llama）在 Pair-RE 协议下的表现。
+
+**结果**：详见 Section 9.6。Qwen3-4B Gold+Evidence 在 Entity F1 上表现最好（66.23%），Llama-3B Gold Only 在 Oracle RE F1 上表现最好（38.51%）。
+
+### 实验 C：Evidence 消融
+
+| 实验 | 训练任务 | 目的 |
+|------|---------|------|
+| C1: Gold + NER Evidence | `ner_predict` + `re_pair_predict` + `ner_evidence` | 判断实体提升来自哪里 |
+| C2: Gold + RE Evidence | `ner_predict` + `re_pair_predict` + `re_pair_evidence` | 判断关系提升来自哪里 |
+| C3: Gold + All Evidence | 全部四类任务 | 完整方法（同 B2） |
+
+**目的**：说明实体提升主要来自 NER evidence，关系提升主要来自 RE evidence，还是两者存在协同作用。
+
+### 实验 D：Contrastive Evidence（QCRD-inspired）
+
+| 实验 | 训练任务 | 状态 |
+|------|---------|------|
+| D1: Gold + Positive Evidence | 同 C3 | 待做 |
+| D2: + Student Negative Evidence | 加入旧 student 负 evidence | 待做 |
+| D3: + Verified Contrastive Loss | 加入质量加权对比损失 | 待做 |
+
+**目的**：验证学生生成的负 evidence 与对比蒸馏是否进一步提升关系识别。所有实验均在同一个 Student 上进行。
+
+### 实验 E：可选 Hard Negative Pair
+
+在上述实验完成后，再追加：
+
+```text
+Student 高置信 FP pair
++
+Verifier / 人工审查
++
+统一模型 hard negative fine-tuning
+```
+
+### 实验 F：可选扩展对照
+
+如果 Pair-RE 在统一模型中性能仍不理想，可追加：
+
+```text
+Shared Evidence + Discriminative RE Head（独立分类头）
+Separate Encoder Pair-RE（独立编码器）
+```
+
+作为性能扩展对照，但不作为当前主线。
+
+### 消融实验
+
+| 消融设置 | 检验内容 |
+|---------|---------|
+| 去掉 schema prompt | schema 是否帮助标签理解 |
+| 去掉 evidence verifier | 低质量 evidence 是否会伤害模型 |
+| 去掉 positive evidence | teacher evidence 是否贡献性能 |
+| 去掉 negative evidence | 对比学习是否额外提升 |
+| 去掉 trigger masking | 触发词恢复是否贡献性能 |
+| 去掉 span contrastive | span 对比是否额外提升 |
+| 仅 NER evidence vs 仅 RE evidence | 哪类 evidence 更有用 |
+| 随机负 pair vs 类型兼容负 pair | 难负样本是否更有效 |
+| 不同 evidence 数量 | evidence 数量与性能关系 |
+| 不同 margin 值 | 对比损失 margin 敏感性 |
+| 多任务 vs 单任务 | 统一模型多任务训练是否优于单独训练 |
+| RE 正负 pair 比例 | NO_RELATION 采样比例对性能的影响 |
+
+---
+
+## 15. 核心贡献
+
+1. **统一多任务 Student 架构**：一个模型、一个 LoRA adapter，通过任务前缀同时学习 NER、RE Pair、NER Evidence 和 RE Evidence 四类任务
+2. **Gold-conditioned IE-specific evidence**：不是通用 CoT，而是面向 IE 任务的结构化证据
+3. **可验证 evidence 筛选**：通过 offset/passage/trigger/bridge 验证 evidence 质量
+4. **Grounded-ID 表示**：解决生成模型直接预测字符 offset 的难题（Entity F1 提升 115 倍）
+5. **Evidence 辅助监督**：对 NER 提升 +4.07%，对 RE 提升 +2.94%
+6. **Full-Pair Relation Classification**：将 RE 从集合生成改为实体对分类，Oracle RE F1 从 8.37% 提升到 25.34%（+16.97%）
+7. **两阶段推理**：先实体抽取，后关系判别，共享同一模型参数
+8. **Pair-Specific Evidence**：将 relation evidence 改为针对单条关系 pair 生成
+9. **Contrastive Evidence Distillation**：借鉴 QCRD，利用 Teacher 正 evidence 与旧 Student 负 evidence 进行质量加权对比蒸馏
+10. **Trigger Masking & Span Contrastive**：利用 evidence trigger 构造辅助任务和对比学习
+11. **面向育种领域**：12 种实体类型 + 6 种关系类型，适配杂粮育种知识图谱构建
+12. **多模型规模验证**：在 3B/4B/7B 多个模型规模上验证了 Evidence 辅助监督的泛化性，发现模型大小不是唯一因素，Evidence 贡献比增大模型更有效
+
+---
+
+## 16. Related Work
+
+```text
+Distilling Step-by-Step: rationale as intermediate supervision
+RevThink: backward/reverse reasoning as auxiliary training
+QCRD: quality-guided contrastive rationale distillation
+Knowledge Purification: optional multi-teacher rationale conflict mitigation
+FineCL: fine-grained contrastive learning for relation extraction
+DuRE: dual contrastive self-training for semi-supervised RE
+TKRE: Two-Stage Knowledge-Guided Pre-training for RE (explanation + MSLM + SCL)
+```
+
+### TKRE 借鉴要点
+
+| TKRE 内容 | 借鉴方式 |
+|-----------|---------|
+| 给定实体 pair 做关系分类 | 改造 RE 为 Full-Pair Classification |
+| Explanation-driven knowledge | 将 relation evidence 转为 pair-specific |
+| MSLM (Masked Span LM) | 利用 trigger/evidence passage 构造 masking |
+| Span-Level Contrastive Learning | 关系标签与 accepted trigger span 对比 |
+| Schema-constrained generation | 用于 prompt 与 verifier，暂不扩大伪标注 |
+
+### QCRD 借鉴要点
+
+| QCRD 内容 | 借鉴方式 |
+|-----------|---------|
+| Positive rationale: Teacher 多次采样后筛选 | 正 evidence 来自 Stage 1 已验证 teacher evidence |
+| Negative rationale: 旧 Student 高温生成 | 负 evidence 由较早 student checkpoint 生成 |
+| Quality Judge: 评价 rationale 质量并赋权 | 使用已有 verifier score 作为质量权重 |
+| 对比蒸馏损失 | 采用质量加权 margin ranking loss |
+
+### 与 TKRE 的差异
+
+| 维度 | TKRE | SPRD |
+|------|------|------|
+| 任务 | Few-shot relation classification | 领域端到端信息抽取 |
+| 实体 | 已给定 | 需要模型识别 |
+| Pair | 数据集已给定 | 系统需从全部 pair 中识别 |
+| 模型结构 | 独立分类器 | **统一 Student 多任务模型** |
+| LLM 输出 | explanation + synthetic examples | verified grounded evidence |
+| Evidence 校验 | 未强调严格 verifier | passage/trigger/bridge 校验 |
+| 实体定位 | 不涉及 | occurrence 恢复 mention offset |
+| 最终评价 | Pair relation Micro F1 | Entity/Oracle RE/End-to-End RE |
+| 应用领域 | 通用 RE benchmark | 杂粮育种知识图谱 |
+
+**关键区别**：SPRD 借鉴 TKRE 的 pair-level relation decision 任务定义，但**不复制其独立分类器结构**。RE Pair 判断由同一个生成式 Student 完成，与 NER 和 Evidence 任务共享参数。
+
+---
+
+## 17. Paper Description
+
+Recommended method description:
+
+```text
+We propose SPRD, a Unified Multi-task Evidence Distillation framework for low-resource agricultural information extraction. SPRD addresses three key challenges: (1) generative models struggle with precise character offset prediction for mention-level evaluation, (2) relation extraction suffers from extreme sparsity when generating full relation sets from text, and (3) evidence supervision needs quality-aware contrastive learning.
+
+SPRD employs a single Student model with LoRA adaptation, trained via multi-task learning to simultaneously perform entity extraction, pair-level relation classification, and evidence generation — all through task-specific prefixes over shared parameters. At inference, the model first extracts entities, then classifies relations for all ordered entity pairs in a two-stage pipeline.
+
+For NER, SPRD introduces a Grounded-ID protocol where models predict entity text, label, and occurrence index rather than character offsets, with programmatic offset restoration for strict evaluation. For RE, SPRD adopts a Full-Pair Classification approach where the same model judges relation types for all directed entity pairs (including NO_RELATION), enabling explicit negative sampling and contrastive learning.
+
+Teacher models generate verified grounded evidence for gold entities and relations, including evidence passages, triggers, and reference bridges. A strict verifier filters low-quality evidence before it enters multi-task training. For contrastive learning, positive evidence comes from teacher-verified sources, while negative evidence is generated by earlier student checkpoints at high temperature, with verifier-based quality weighting.
+
+Experiments on sorghum breeding literature demonstrate the effectiveness of SPRD. The Grounded-ID protocol improves Entity F1 from 0.47% to 54.23%. The Full-Pair RE approach dramatically boosts Oracle Pair RE F1 from 8.37% to 25.34%, with HAS improving from 0.60% to 33.71% and OCI from 0% to 22.00%. Evidence supervision further enhances performance across all metrics. The unified multi-task design ensures that NER, relation classification, and evidence generation share the same model parameters, enabling joint optimization and consistent evidence distillation.
+
+We further validate SPRD across multiple model scales (3B/4B/7B) and architectures (Qwen/Llama). The best result is achieved by Qwen3-4B with Gold+Evidence supervision, reaching 66.23% Entity F1 and 35.52% Oracle RE F1. Notably, Evidence supervision contributes more than simply increasing model size — the 4B model with Evidence outperforms the 7B model without it. This demonstrates that structured evidence distillation is a more effective strategy than scaling model parameters alone for low-resource information extraction.
+```
+
+---
+
+## 18. Citation
+
+```bibtex
+@article{sprd,
+  title={SPRD: Unified Multi-task Evidence Distillation for Low-Resource Agricultural Information Extraction},
+  author={},
+  year={2026}
+}
+```

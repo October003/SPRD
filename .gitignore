@@ -1,0 +1,55 @@
+# Secrets / local environment
+.env
+.env.*
+!.env.example
+*.local
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# IDE / OS
+.DS_Store
+.vscode/
+.idea/
+
+# Logs and temporary runtime files
+*.log
+*.pid
+*.tmp
+*.bak
+*.bak.*
+nohup.out
+
+# Model weights and training states
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.gguf
+optimizer.pt
+scheduler.pt
+trainer_state.json
+rng_state*.pth
+
+# Generated experiment artifacts, processed data, checkpoints, merged models,
+# logs, and evaluation outputs. Keep results summarized in README instead.
+artifacts/
+
+# Dataset library caches
+.cache/
+cache/
+wandb/
+runs/
+
+# Package/build outputs
+build/
+dist/
+*.egg-info/

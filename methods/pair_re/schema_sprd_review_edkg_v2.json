@@ -1,0 +1,203 @@
+{
+  "entity_types": {
+    "CROP": {
+      "definition": "作物名称、物种名称、作物类别名称。只标注文本中实际出现且具体可指认的 crop/species/category mention。",
+      "positive_examples": ["sorghum", "foxtail millet", "Tartary buckwheat", "barley", "mung bean", "Setaria italica", "Fagopyrum esculentum"],
+      "negative_examples": ["plants", "species", "cereals", "a cereal crop"],
+      "boundary_rules": [
+        "俗名和学名都可标；若全称和括号学名都明确出现，可分别保留。",
+        "泛称且不指向具体作物对象时不标。"
+      ]
+    },
+    "VAR": {
+      "definition": "具体品种、材料、品系、栽培品种、基因型、资源、突变体、转基因材料等具体育种对象。",
+      "positive_examples": ["Jingu 21", "An04-4783", "LN-sensitive genotype", "LN-insensitive genotype", "transgenic lines"],
+      "negative_examples": ["cultivar", "genotype", "lines", "varieties"],
+      "boundary_rules": [
+        "若长表达和核心命名对象都能独立成立，可同时保留。",
+        "若前缀只是普通类别词，慎重决定是否并入。"
+      ]
+    },
+    "TRT": {
+      "definition": "表型、农艺、品质、抗性/耐性、生理生化指标等具体性状表达。",
+      "positive_examples": ["plant height", "seed yield", "kernel weight", "drought resistance", "chlorophyll content", "seed-setting rate", "salinity tolerance"],
+      "negative_examples": ["traits", "phenotypes", "differences", "variation", "genetic basis", "molecular mechanism", "response"],
+      "boundary_rules": [
+        "只有构成具体、可指认的性状表达时才标。",
+        "泛指或抽象概念通常不标。"
+      ]
+    },
+    "GST": {
+      "definition": "生育时期、生长阶段、发育阶段、调查阶段、测定阶段。",
+      "positive_examples": ["seedling stage", "maturity stage", "grain-filling stage", "heading stage"],
+      "negative_examples": ["纯年份", "纯时间点", "裸数字", "试验轮次"],
+      "boundary_rules": [
+        "必须有明确阶段语义。",
+        "单纯时间不等于 GST。"
+      ]
+    },
+    "GENE": {
+      "definition": "基因、候选基因、基因家族成员、稳定的基因符号或名称。",
+      "positive_examples": ["Waxy", "EP2", "SiCST1", "SbSNAC1", "FtMYB10"],
+      "negative_examples": ["genes", "gene expression", "transcription factors"],
+      "boundary_rules": [
+        "具体命名对象才标。",
+        "全称和简称若都在原文明确出现，可分别保留。"
+      ]
+    },
+    "QTL": {
+      "definition": "QTL、遗传位点、定位区间、MQTL、遗传座位、明确位点对象。",
+      "positive_examples": ["qPH3.1", "MQTL", "resistance locus", "QTL for SDW", "6H QTL"],
+      "negative_examples": ["loci", "regions", "intervals"],
+      "boundary_rules": [
+        "若 locus/region 被明确当作定位对象，可标为 QTL。",
+        "普通区间泛称不标。"
+      ]
+    },
+    "MRK": {
+      "definition": "SSR / SNP / InDel / KASP / DArT 等具体分子标记。",
+      "positive_examples": ["SNP_rs12345", "GBM1498", "KDH", "SB3344", "KASP_Chr2_15Mb"],
+      "negative_examples": ["markers", "marker-trait associations"],
+      "boundary_rules": [
+        "必须尽量具体到可识别的标记对象。",
+        "纯类别名通常不标。"
+      ]
+    },
+    "CHR": {
+      "definition": "染色体、连锁群、染色体编号、染色体区段名称。",
+      "positive_examples": ["Chr1", "chromosome 2H", "LG10", "SBI-03", "6H"],
+      "negative_examples": ["region", "interval"],
+      "boundary_rules": [
+        "染色体命名表达可标。",
+        "普通空间描述词通常不标为 CHR。"
+      ]
+    },
+    "BM": {
+      "definition": "育种方法、筛选方法、检测方法、组学/测序/定位分析方法、技术路线。",
+      "positive_examples": ["hybridization", "QTL mapping", "RNA-Seq", "genome-wide association studies", "association mapping", "degradome sequencing"],
+      "negative_examples": ["study", "analysis", "investigation", "experiment"],
+      "boundary_rules": [
+        "BM 要有明确技术/方法语义。",
+        "BM 默认主要通过 USE 连边，不默认承担 HAS 或 AFF。"
+      ]
+    },
+    "CROSS": {
+      "definition": "亲本/父母本组合、杂交组合、来源组合表达。",
+      "positive_examples": ["A x B", "Prisma x Apex", "Yugu 5 x Jigu 31"],
+      "negative_examples": ["单独亲本名", "population"],
+      "boundary_rules": [
+        "组合表达优先标 CROSS。",
+        "单独亲本名字通常按 VAR 处理。"
+      ]
+    },
+    "ABS": {
+      "definition": "非生物胁迫、逆境处理、非生物处理条件。",
+      "positive_examples": ["drought stress", "salt stress", "heat stress", "PEG-mediated drought treatment", "HD treatment"],
+      "negative_examples": ["treatment", "condition", "control"],
+      "boundary_rules": [
+        "必须体现胁迫/逆境/处理条件语义。",
+        "无明确胁迫语义的泛称不标。"
+      ]
+    },
+    "BIS": {
+      "definition": "生物胁迫、病虫草害、病原物、虫害对象。",
+      "positive_examples": ["stem rust", "aphids", "southern root-knot nematodes", "bulk Pca inoculum"],
+      "negative_examples": ["pathogen", "pest", "disease"],
+      "boundary_rules": [
+        "必须是具体、可指认的生物胁迫对象。",
+        "泛称通常不标。"
+      ]
+    }
+  },
+  "relation_types": {
+    "CON": {
+      "definition": "明确的归属、从属、对应、别名、简称/全称、学名/俗名、同位说明关系。",
+      "direction": "上位/来源/全称/作物/类别 -> 下位/成员/简称/品种/同位对象；方向必须由文本支持。",
+      "positive_type_signatures": ["CROP->VAR", "CROP->CROP", "GENE->GENE", "TRT->TRT", "CROSS->VAR", "VAR->VAR"],
+      "positive_triggers": ["is", "are", "also known as", "abbreviated as", "derived from", "selected from", "accessions of", "cultivar of", "(", ")"],
+      "negative_contrasts": [
+        "不能因为长实体包含短实体，或两个实体相邻出现，就自动标 CON。",
+        "只有明确表达属于、即、又称、括号别名、同位说明、作物-品种归属等关系时才标。"
+      ]
+    },
+    "USE": {
+      "definition": "明确的采用、使用、借助、通过某方法、技术、材料进行分析、筛选、育种、检测、定位等。",
+      "direction": "方法/技术/材料/工具 -> 被分析、检测、定位、筛选或育种的对象。",
+      "positive_type_signatures": ["BM->GENE", "BM->MRK", "BM->QTL", "BM->TRT", "BM->BM", "MRK->TRT", "MRK->GENE", "BM->CROP", "BM->VAR"],
+      "positive_triggers": ["using", "used", "applied", "via", "through", "by", "with", "based on", "detected using", "mapped using", "verified by"],
+      "negative_contrasts": [
+        "BM 默认主要通过 USE 与对象建立关系，不默认承担 HAS 或 AFF。",
+        "若文本只是提到方法存在，而没有采用/使用语义，不标 USE。",
+        "若文本表达 QTL was detected using GWAS，方向应为 GWAS->QTL，而不是 QTL->GWAS。"
+      ]
+    },
+    "HAS": {
+      "definition": "文本明确表达某对象具有、表现出、具备、拥有某性状时使用。",
+      "direction": "具备者/材料/品种/作物 -> 性状/属性。",
+      "positive_type_signatures": ["VAR->TRT", "CROP->TRT"],
+      "positive_triggers": ["showed", "had", "exhibited", "possessed", "tolerant", "resistant", "with", "high", "low"],
+      "negative_contrasts": [
+        "研究背景句、研究目的句、分析对象句，不自动产生 HAS。",
+        "比较句不自动给比较双方都加 HAS；只有属性归属被原文明确表达时才保留。",
+        "研究 A 的某性状不等于 A HAS 某性状。",
+        "若关系能更精确地连到性状，优先连到 TRT，而不是笼统连到 CROP/VAR。"
+      ]
+    },
+    "AFF": {
+      "definition": "明确的影响、调控、促进、抑制、响应、敏感、耐受、抗性等方向性作用关系。",
+      "direction": "因素/调控者/胁迫/病害/基因 -> 被影响的性状、响应、基因或对象；优先连到具体 TRT。",
+      "positive_type_signatures": ["ABS->TRT", "BIS->TRT", "GENE->TRT", "GENE->GENE", "ABS->GENE", "BIS->GENE", "TRT->TRT", "ABS->VAR", "BIS->VAR"],
+      "positive_triggers": ["regulate", "affect", "enhance", "suppress", "induce", "inhibit", "improve", "reduce", "increase", "decrease", "responsive to", "sensitive to", "tolerant to", "resistant to", "damaged by", "infected by"],
+      "negative_contrasts": [
+        "ABS/BIS 默认不直接连到 CROP/VAR 为 AFF，除非原文明确表达对象级 resistant to、sensitive to、tolerant to、damaged by、infected by。",
+        "若文本真正表达胁迫影响某性状，应优先连到 TRT，而不是 CROP/VAR。",
+        "弱相关、候选对应、定位信息不标 AFF。"
+      ]
+    },
+    "OCI": {
+      "definition": "发生于、测定于、调查于、处理于某生育时期或阶段。",
+      "direction": "发生/测定/处理的实体或事件 -> 生育时期/阶段。",
+      "positive_type_signatures": ["TRT->GST", "ABS->GST", "BIS->GST"],
+      "positive_triggers": ["at seedling stage", "at maturity", "during heading stage", "measured at", "during", "at"],
+      "negative_contrasts": [
+        "纯时间点、年份、轮次、场次，不标 OCI。",
+        "只有明确阶段语义才可标 OCI。"
+      ]
+    },
+    "LOI": {
+      "definition": "定位、映射、连锁、位于、关联、候选对应等分子证据关系。",
+      "direction": "被定位/关联/候选的对象 -> 染色体、区间、标记、QTL、性状或候选对象；方向按文本证据和任务约定保持一致。",
+      "positive_type_signatures": ["QTL->TRT", "QTL->CHR", "MRK->QTL", "MRK->CHR", "MRK->TRT", "GENE->CHR", "GENE->TRT", "QTL->GENE"],
+      "positive_triggers": ["associated with", "linked to", "mapped to", "located on", "flanked by", "candidate for", "co-localized with"],
+      "negative_contrasts": [
+        "GENE->TRT 若表达 regulate/affect/control/enhance/suppress 等作用，标 AFF。",
+        "GENE->TRT 若表达 associated with/candidate for/mapped to/linked to 等证据链关系，标 LOI。",
+        "只是弱相关或共现不标 LOI。"
+      ]
+    }
+  },
+  "global_entity_rules": [
+    "仅标注文本中实际出现的 mention，不翻译、不改写、不归一化替换。",
+    "实体边界采用最小但完整原则。",
+    "相同字符串若在不同位置出现，应视为不同 mention。",
+    "允许嵌套或重叠实体，但仅当各 span 都具有独立、明确、可复核的实体意义。",
+    "不允许机械拆分出无独立意义的子串。",
+    "同一个完全相同的 span 原则上只保留一个最合适的标签。"
+  ],
+  "global_relation_rules": [
+    "关系是否成立，优先依据文本中的显式语义和直接证据，而不是实体类型组合。",
+    "只有当文本明确表达两个实体 mention 之间的语义联系时，才建立关系。",
+    "若文本仅体现背景、主题、研究目的、实验共现、弱关联，不建立关系。",
+    "同一对 mention 只保留一个最贴切的关系标签。",
+    "若一个关系需要借助常识推断才能成立，则不要保留。",
+    "若关系能更精确地连到性状 TRT，则优先连到 TRT，而不是笼统连到 CROP/VAR。"
+  ],
+  "forbidden_relation_patterns": [
+    "同句共现就连边",
+    "同主题就连边",
+    "研究对象与研究目标自动相连",
+    "方法与性状自动相连",
+    "比较句中所有对象自动继承性状",
+    "只凭领域常识补出未明说关系"
+  ]
+}

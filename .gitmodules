@@ -1,0 +1,9 @@
+[submodule "ADELIE"]
+	path = ADELIE
+	url = https://github.com/THU-KEG/ADELIE.git
+[submodule "TKRE"]
+	path = TKRE
+	url = https://github.com/UESTC-GQJ/TKRE.git
+[submodule "distilling-step-by-step"]
+	path = distilling-step-by-step
+	url = https://github.com/google-research/distilling-step-by-step.git
