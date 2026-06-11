@@ -15,6 +15,7 @@ MCBIE is a low-resource minor crop breeding information extraction project. The 
 - [Experiments](#experiments)
 - [How To Run](#how-to-run)
 - [Project Structure](#project-structure)
+- [Repository Migration](#repository-migration)
 - [Related Work](#related-work)
 
 ---
@@ -494,6 +495,94 @@ External reference repositories are kept locally for method comparison:
 | ADELIE | `ADELIE/` | Information extraction reference |
 | TKRE | `TKRE/` | Knowledge-guided RE reference |
 | Distilling Step-by-Step | `distilling-step-by-step/` | Rationale supervision reference |
+
+---
+
+## Repository Migration
+
+Remote repository:
+
+```text
+https://github.com/October003/SPRD.git
+```
+
+This repository is intended to store code, configs, schemas, README notes, and the small original dataset files. It does not store generated experiment artifacts or model weights.
+
+Ignored local outputs:
+
+```text
+artifacts/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+.env*
+*.local
+```
+
+The local `artifacts/` directory contains processed data, checkpoints, merged models, logs, and evaluation outputs. These files should be regenerated or moved separately with `rsync` / `scp` if needed.
+
+Push from the current server:
+
+```bash
+git remote add origin https://github.com/October003/SPRD.git
+git push -u origin main
+```
+
+Clone on a new server:
+
+```bash
+git clone --recurse-submodules https://github.com/October003/SPRD.git
+cd SPRD
+```
+
+If the repository was cloned without submodules:
+
+```bash
+git submodule update --init --recursive
+```
+
+Minimum new-server setup:
+
+```bash
+conda create -n distill python=3.10 -y
+conda activate distill
+
+pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 \
+  --index-url https://download.pytorch.org/whl/cu121
+pip install transformers==4.57.6 peft==0.19.1 datasets accelerate pyyaml
+pip install vllm==0.7.3 scipy scikit-learn
+```
+
+Expected local base model path used by configs:
+
+```text
+/data/users/ysj/Code/models/Qwen3-4B-Instruct-2507
+```
+
+If the new server uses a different model path, update:
+
+```text
+methods/pair_re/configs/pair_re_mimo_v3_gold_plus_evidence_qwen3_4b.yaml
+methods/save_scl/configs/save_spl_mimo_v3_qwen3_4b.yaml
+```
+
+Current experiment convention:
+
+- Current model-selection comparisons use `dataset/val.json`.
+- `dataset/test.json` is held out for final reporting and should not be mixed with validation results.
+- E4 means MIMO v3 Gold + Evidence.
+- E5 means E4 continued with mined false-positive label preference, implemented via the historical `methods/save_scl/` training code but using `contrastive_loss_type: preference`.
+
+After restarting Codex on a new server, first inspect:
+
+```bash
+git status --short
+sed -n '1,260p' README.md
+```
+
+Then continue from the validation workflow in [How To Run](#how-to-run).
 
 ---
 
